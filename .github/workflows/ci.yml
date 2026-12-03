@@ -13,7 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Select latest Xcode
-        run: sudo xcode-select -s /Applications/Xcode.app
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          sudo xcode-select -s "$LATEST_XCODE"
+          swift --version
       - name: Build universal release
         run: swift build -c release --arch arm64 --arch x86_64
       - name: Run tests
