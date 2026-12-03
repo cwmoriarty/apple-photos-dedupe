@@ -1,0 +1,6 @@
+.build/
+*.app/
+Icon.icns
+.DS_Store
+*.xcuserdata
+.swiftpm/
