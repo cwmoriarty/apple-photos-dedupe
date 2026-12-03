@@ -111,18 +111,23 @@ xcodebuild archive \
   -configuration Release \
   -destination "generic/platform=macOS" \
   -archivePath "$ARCHIVE_PATH" \
-  -allowProvisioningUpdates \
-  -authenticationKeyPath "$APP_STORE_CONNECT_KEY_PATH" \
-  -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
-  -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+  -allowProvisioningUpdates
 
-xcodebuild -exportArchive \
+if ! xcodebuild -exportArchive \
   -archivePath "$ARCHIVE_PATH" \
   -exportOptionsPlist "$ROOT/Config/ExportOptions.plist" \
   -exportPath "$EXPORT_PATH" \
-  -allowProvisioningUpdates \
-  -authenticationKeyPath "$APP_STORE_CONNECT_KEY_PATH" \
-  -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
-  -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+  -allowProvisioningUpdates; then
+  echo "Retrying export with App Store Connect API key..."
+  rm -rf "$EXPORT_PATH"
+  xcodebuild -exportArchive \
+    -archivePath "$ARCHIVE_PATH" \
+    -exportOptionsPlist "$ROOT/Config/ExportOptions.plist" \
+    -exportPath "$EXPORT_PATH" \
+    -allowProvisioningUpdates \
+    -authenticationKeyPath "$APP_STORE_CONNECT_KEY_PATH" \
+    -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+    -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+fi
 
 echo "Uploaded ${APP_NAME} ${MARKETING_VERSION} (${BUILD_NUMBER}) to TestFlight."
