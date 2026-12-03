@@ -1,6 +1,11 @@
 .build/
+dist/
 *.app/
+*.zip
+*.dmg
+*.pkg
 Icon.icns
+AppIcon.icns
 .DS_Store
 *.xcuserdata
 .swiftpm/

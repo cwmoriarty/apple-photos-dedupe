@@ -17,8 +17,18 @@ Native macOS Swift application that finds exact and visually similar photos, Liv
 ```bash
 swift test
 swift build
-APP_NAME=ApplePhotosDedupe BUNDLE_ID=com.cwmoriarty.apple-photos-dedupe ./Scripts/package_app.sh debug
+SIGNING_MODE=adhoc ./Scripts/package_app.sh debug
 open ./ApplePhotosDedupe.app
+```
+
+## Release & TestFlight
+
+```bash
+# Universal Developer ID signed & notarized DMG + ZIP in dist/
+./Scripts/sign-and-notarize.sh
+
+# Universal Mac App Store signed .pkg uploaded to TestFlight
+./Scripts/upload_testflight.sh
 ```
 
 See [SPEC.md](SPEC.md) for the full architecture and algorithm pipeline.
