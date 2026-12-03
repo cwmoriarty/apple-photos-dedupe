@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Build universal (arm64 + x86_64) ApplePhotosDedupe.app signed for Mac App Store,
-# package into a signed .pkg installer, validate, and upload to TestFlight via altool.
+# Generate a temporary Xcode project via xcodegen, archive ApplePhotosDedupe for macOS
+# with automatic cloud signing, and upload directly to TestFlight / App Store Connect.
 set -euo pipefail
 
-MODE=${1:-upload} # "validate" or "upload"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
@@ -17,77 +16,113 @@ fi
 
 APP_NAME=${APP_NAME:-ApplePhotosDedupe}
 BUNDLE_ID=${BUNDLE_ID:-com.cwmoriarty.apple-photos-dedupe}
-ARCHES=${ARCHES:-"arm64 x86_64"}
-DIST_DIR="$ROOT/dist"
-mkdir -p "$DIST_DIR"
+TEAM_ID=${TEAM_ID:-H6PKD5RFCR}
 
-PKG_PATH="$DIST_DIR/${APP_NAME}-${MARKETING_VERSION}-build${BUILD_NUMBER}.pkg"
-MAS_PROFILE="${MAS_PROVISIONING_PROFILE:-$APPLE_KEYS_DIR/ApplePhotosDedupe_Mac_App_Store.provisionprofile}"
-
-for f in "${MAS_APP_PRIVATE_KEY:-}" "${MAS_APP_CERT:-}" "${MAS_INSTALLER_PRIVATE_KEY:-}" "${MAS_INSTALLER_CERT:-}" "${MAS_PROFILE}" "${APP_STORE_CONNECT_KEY_PATH:-}"; do
-  if [[ -z "$f" || ! -f "$f" ]]; then
-    echo "Error: Missing Mac App Store signing file: ${f:-<unset>}" >&2
+for var in APP_STORE_CONNECT_KEY_PATH APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID; do
+  if [[ -z "${!var:-}" ]]; then
+    echo "Error: Missing $var (check ${APPLE_KEYS_DIR}/apple-signing.env)." >&2
     exit 1
   fi
 done
 
-TMP_DIR="$(mktemp -d)"
-KC="${TMP_DIR}/mas-signing.keychain-db"
-KPW="$(openssl rand -hex 16)"
-ORIG_KCS=$(security list-keychains -d user | tr -d '"')
-
-cleanup() {
-  # shellcheck disable=SC2086
-  security list-keychains -d user -s ${ORIG_KCS} >/dev/null 2>&1 || true
-  security delete-keychain "${KC}" >/dev/null 2>&1 || true
-  rm -rf "${TMP_DIR}"
-}
-trap cleanup EXIT
-
-security create-keychain -p "${KPW}" "${KC}"
-security set-keychain-settings -lut 3600 "${KC}"
-security unlock-keychain -p "${KPW}" "${KC}"
-if [[ -n "${WWDR_INTERMEDIATE:-}" && -f "${WWDR_INTERMEDIATE}" ]]; then
-  security import "${WWDR_INTERMEDIATE}" -k "${KC}" -T /usr/bin/codesign -T /usr/bin/productbuild >/dev/null
-fi
-security import "${MAS_APP_CERT}" -k "${KC}" -T /usr/bin/codesign >/dev/null
-security import "${MAS_APP_PRIVATE_KEY}" -k "${KC}" -T /usr/bin/codesign >/dev/null
-security import "${MAS_INSTALLER_CERT}" -k "${KC}" -T /usr/bin/productbuild -T /usr/bin/productsign >/dev/null
-security import "${MAS_INSTALLER_PRIVATE_KEY}" -k "${KC}" -T /usr/bin/productbuild -T /usr/bin/productsign >/dev/null
-security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild:,productsign: -s -k "${KPW}" "${KC}" >/dev/null
-# shellcheck disable=SC2086
-security list-keychains -d user -s "${KC}" ${ORIG_KCS}
-
-ARCHES="$ARCHES" \
-APP_NAME="$APP_NAME" \
-BUNDLE_ID="$BUNDLE_ID" \
-APP_IDENTITY="$MAS_APP_IDENTITY" \
-PROVISIONING_PROFILE="$MAS_PROFILE" \
-APP_ENTITLEMENTS="$ROOT/Config/AppStore.entitlements" \
-"$ROOT/Scripts/package_app.sh" release
-
-APP_BUNDLE="$ROOT/${APP_NAME}.app"
-codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-
-rm -f "$PKG_PATH"
-productbuild \
-  --component "$APP_BUNDLE" /Applications \
-  --sign "$MAS_INSTALLER_IDENTITY" \
-  --keychain "$KC" \
-  "$PKG_PATH"
-
-pkgutil --check-signature "$PKG_PATH"
-
-if [[ "$MODE" == "validate" ]]; then
-  xcrun altool --validate-app "$PKG_PATH" \
-    --api-key "$APP_STORE_CONNECT_KEY_ID" \
-    --api-issuer "$APP_STORE_CONNECT_ISSUER_ID" \
-    --p8-file-path "$APP_STORE_CONNECT_KEY_PATH"
-else
-  xcrun altool --upload-package "$PKG_PATH" \
-    --api-key "$APP_STORE_CONNECT_KEY_ID" \
-    --api-issuer "$APP_STORE_CONNECT_ISSUER_ID" \
-    --p8-file-path "$APP_STORE_CONNECT_KEY_PATH"
+if ! command -v xcodegen >/dev/null 2>&1; then
+  echo "Error: xcodegen is required for TestFlight cloud-signed archive (brew install xcodegen)." >&2
+  exit 1
 fi
 
-echo "Done ($MODE): $PKG_PATH"
+TF_DIR="$ROOT/.build/testflight"
+rm -rf "$TF_DIR"
+mkdir -p "$TF_DIR"
+
+cat > "$TF_DIR/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>\$(PRODUCT_NAME)</string>
+    <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
+    <key>CFBundleIdentifier</key><string>\$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleExecutable</key><string>\$(EXECUTABLE_NAME)</string>
+    <key>CFBundlePackageType</key><string>\$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+    <key>CFBundleShortVersionString</key><string>\$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>\$(CURRENT_PROJECT_VERSION)</string>
+    <key>LSMinimumSystemVersion</key><string>\$(MACOSX_DEPLOYMENT_TARGET)</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+    <key>ITSAppUsesNonExemptEncryption</key><false/>
+    <key>NSPhotoLibraryUsageDescription</key><string>ApplePhotosDedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>ApplePhotosDedupe creates and updates the Review Duplicates album in Apple Photos.</string>
+</dict>
+</plist>
+PLIST
+
+cat > "$TF_DIR/project.yml" <<YAML
+name: ${APP_NAME}
+options:
+  deploymentTarget:
+    macOS: "15.0"
+packages:
+  ApplePhotosDedupePkg:
+    path: ../..
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "${MARKETING_VERSION}"
+    CURRENT_PROJECT_VERSION: "${BUILD_NUMBER}"
+    DEVELOPMENT_TEAM: "${TEAM_ID}"
+    CODE_SIGN_STYLE: "Automatic"
+    CODE_SIGN_IDENTITY: "Apple Development"
+    ENABLE_HARDENED_RUNTIME: "YES"
+targets:
+  ${APP_NAME}:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../../Sources/${APP_NAME}
+      - path: ../../Resources/Assets.xcassets
+    dependencies:
+      - package: ApplePhotosDedupePkg
+        product: DedupeEngine
+    entitlements:
+      path: ../../Config/AppStore.entitlements
+    settings:
+      PRODUCT_NAME: "${APP_NAME}"
+      PRODUCT_BUNDLE_IDENTIFIER: "${BUNDLE_ID}"
+      INFOPLIST_FILE: "Info.plist"
+      CODE_SIGN_ENTITLEMENTS: "../../Config/AppStore.entitlements"
+      ASSETCATALOG_COMPILER_APPICON_NAME: "AppIcon"
+schemes:
+  ${APP_NAME}:
+    build:
+      targets:
+        ${APP_NAME}: all
+    archive:
+      config: Release
+YAML
+
+xcodegen generate --spec "$TF_DIR/project.yml" --project "$TF_DIR"
+
+ARCHIVE_PATH="$TF_DIR/${APP_NAME}.xcarchive"
+EXPORT_PATH="$ROOT/dist/testflight"
+rm -rf "$EXPORT_PATH"
+
+xcodebuild archive \
+  -project "$TF_DIR/${APP_NAME}.xcodeproj" \
+  -scheme "${APP_NAME}" \
+  -configuration Release \
+  -destination "generic/platform=macOS" \
+  -archivePath "$ARCHIVE_PATH" \
+  -allowProvisioningUpdates \
+  -authenticationKeyPath "$APP_STORE_CONNECT_KEY_PATH" \
+  -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+  -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+xcodebuild -exportArchive \
+  -archivePath "$ARCHIVE_PATH" \
+  -exportOptionsPlist "$ROOT/Config/ExportOptions.plist" \
+  -exportPath "$EXPORT_PATH" \
+  -allowProvisioningUpdates \
+  -authenticationKeyPath "$APP_STORE_CONNECT_KEY_PATH" \
+  -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+  -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+
+echo "Uploaded ${APP_NAME} ${MARKETING_VERSION} (${BUILD_NUMBER}) to TestFlight."
