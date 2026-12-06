@@ -8,24 +8,71 @@ public enum PhotoStagerError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unauthorized:
-            return "Apple Photos access was denied. Enable Photos access in System Settings -> Privacy & Security."
+            return "Apple Photos access was denied. Enable Photos access in System Settings -> Privacy & Security -> Photos."
         case .albumCreationFailed:
             return "Could not find or create the Review Duplicates album."
         }
     }
 }
 
+public struct UserAlbumInfo: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let estimatedCount: Int
+
+    public init(id: String, title: String, estimatedCount: Int) {
+        self.id = id
+        self.title = title
+        self.estimatedCount = estimatedCount
+    }
+}
+
 public actor PhotoAlbumStager {
     public static let defaultAlbumTitle = "Review Duplicates"
+    private static let batchSize = 500
 
     public init() {}
+
+    public func authorizationStatus() -> PHAuthorizationStatus {
+        PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    }
 
     public func requestAccess() async -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         return status == .authorized || status == .limited
     }
 
-    /// Adds the given PHAsset localIdentifiers into the "Review Duplicates" album without duplicating existing entries.
+    public func fetchUserAlbums() async -> [UserAlbumInfo] {
+        guard await requestAccess() else { return [] }
+        let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+        var result: [UserAlbumInfo] = []
+        collections.enumerateObjects { collection, _, _ in
+            guard let title = collection.localizedTitle,
+                  title != Self.defaultAlbumTitle
+            else { return }
+            result.append(UserAlbumInfo(
+                id: collection.localIdentifier,
+                title: title,
+                estimatedCount: max(0, collection.estimatedAssetCount)
+            ))
+        }
+        return result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    public func assetIDs(inAlbumsWithIDs albumIDs: Set<String>) -> Set<String> {
+        guard !albumIDs.isEmpty else { return [] }
+        let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: Array(albumIDs), options: nil)
+        var locked = Set<String>()
+        collections.enumerateObjects { album, _, _ in
+            let assets = PHAsset.fetchAssets(in: album, options: nil)
+            assets.enumerateObjects { asset, _, _ in
+                locked.insert(asset.localIdentifier)
+            }
+        }
+        return locked
+    }
+
+    /// Adds the given PHAsset localIdentifiers into the "Review Duplicates" album in 500-item batches without duplicating existing entries.
     public func stageCandidates(
         assetIdentifiers: [String],
         albumTitle: String = PhotoAlbumStager.defaultAlbumTitle
@@ -41,16 +88,26 @@ public actor PhotoAlbumStager {
             existingIDs.insert(asset.localIdentifier)
         }
 
-        let newIDs = assetIdentifiers.filter { !existingIDs.contains($0) }
-        guard !newIDs.isEmpty else { return 0 }
+        let uniqueNewIDs = Array(Set(assetIdentifiers).subtracting(existingIDs))
+        guard !uniqueNewIDs.isEmpty else { return 0 }
 
-        let assetsToAdd = PHAsset.fetchAssets(withLocalIdentifiers: newIDs, options: nil)
-        try await PHPhotoLibrary.shared().performChanges {
-            if let req = PHAssetCollectionChangeRequest(for: album) {
-                req.addAssets(assetsToAdd)
+        var totalAdded = 0
+        var start = 0
+        while start < uniqueNewIDs.count {
+            let end = min(start + Self.batchSize, uniqueNewIDs.count)
+            let chunk = Array(uniqueNewIDs[start..<end])
+            let assetsToAdd = PHAsset.fetchAssets(withLocalIdentifiers: chunk, options: nil)
+            if assetsToAdd.count > 0 {
+                try await PHPhotoLibrary.shared().performChanges {
+                    if let req = PHAssetCollectionChangeRequest(for: album) {
+                        req.addAssets(assetsToAdd)
+                    }
+                }
+                totalAdded += assetsToAdd.count
             }
+            start = end
         }
-        return assetsToAdd.count
+        return totalAdded
     }
 
     private func findOrCreateAlbum(titled title: String) async throws -> PHAssetCollection {
@@ -61,17 +118,23 @@ public actor PhotoAlbumStager {
             return existing
         }
 
-        nonisolated(unsafe) var placeholderID: String?
-        try await PHPhotoLibrary.shared().performChanges {
-            let createReq = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
-            placeholderID = createReq.placeholderForCreatedAssetCollection.localIdentifier
-        }
-
-        guard let id = placeholderID,
-              let created = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject
-        else {
+        let createdID = try await createAlbumReturningIdentifier(titled: title)
+        guard let created = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [createdID], options: nil).firstObject else {
             throw PhotoStagerError.albumCreationFailed
         }
         return created
+    }
+
+    private func createAlbumReturningIdentifier(titled title: String) async throws -> String {
+        final class Box: @unchecked Sendable { var id: String? }
+        let box = Box()
+        try await PHPhotoLibrary.shared().performChanges {
+            let createReq = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+            box.id = createReq.placeholderForCreatedAssetCollection.localIdentifier
+        }
+        guard let id = box.id else {
+            throw PhotoStagerError.albumCreationFailed
+        }
+        return id
     }
 }

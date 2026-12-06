@@ -79,6 +79,7 @@ targets:
     sources:
       - path: ../../Sources/${APP_NAME}
       - path: ../../Resources/Assets.xcassets
+      - path: ../../Resources/PrivacyInfo.xcprivacy
     dependencies:
       - package: ApplePhotosDedupePkg
         product: DedupeEngine

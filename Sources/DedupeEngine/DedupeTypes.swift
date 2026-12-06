@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 public enum PerceptualAlgorithm: String, CaseIterable, Sendable, Codable {
     case pHash = "pHash (DCT)"
@@ -8,20 +9,133 @@ public enum PerceptualAlgorithm: String, CaseIterable, Sendable, Codable {
 }
 
 public enum TimestampPreference: String, CaseIterable, Sendable, Codable {
-    case oldest
-    case newest
+    case oldest = "Oldest capture"
+    case newest = "Newest capture"
 }
 
-public struct CandidateAsset: Identifiable, Hashable, Sendable {
-    public let id: String // PHAsset.localIdentifier
+public enum MediaFormatFidelity: Int, Comparable, Sendable, Codable {
+    case unknown = 0
+    case lossyCompressed = 1 // JPEG, MP4, MOV, HEVC
+    case heic = 2            // HEIC, HEIF, AVIF
+    case lossless = 3        // PNG, TIFF, BMP
+    case raw = 4             // DNG, ProRAW, CR2, CR3, NEF, ARW, RAF, ORF
+
+    public static func < (lhs: MediaFormatFidelity, rhs: MediaFormatFidelity) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public var label: String {
+        switch self {
+        case .raw: return "RAW"
+        case .lossless: return "Lossless"
+        case .heic: return "HEIC"
+        case .lossyCompressed: return "JPEG"
+        case .unknown: return "Media"
+        }
+    }
+
+    public static func infer(filename: String, utiIdentifier: String? = nil) -> MediaFormatFidelity {
+        if let uti = utiIdentifier?.lowercased() {
+            if uti.contains("raw") || uti.contains("dng") { return .raw }
+            if uti.contains("png") || uti.contains("tiff") || uti.contains("bmp") { return .lossless }
+            if uti.contains("heic") || uti.contains("heif") || uti.contains("avif") { return .heic }
+            if uti.contains("jpeg") || uti.contains("jpg") || uti.contains("mpeg") || uti.contains("quicktime") {
+                return .lossyCompressed
+            }
+        }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw":
+            return .raw
+        case "png", "tif", "tiff", "bmp":
+            return .lossless
+        case "heic", "heif", "avif":
+            return .heic
+        case "jpg", "jpeg", "jpe", "webp", "mov", "mp4", "m4v":
+            return .lossyCompressed
+        default:
+            return .unknown
+        }
+    }
+}
+
+public enum AssetMediaKind: String, Sendable, Codable, Comparable {
+    case photo
+    case livePhoto
+    case video
+
+    private var rank: Int {
+        switch self {
+        case .photo: return 0
+        case .video: return 1
+        case .livePhoto: return 2
+        }
+    }
+
+    public static func < (lhs: AssetMediaKind, rhs: AssetMediaKind) -> Bool {
+        lhs.rank < rhs.rank
+    }
+}
+
+public enum MatchTier: String, Sendable, Codable {
+    case exactSHA256 = "Exact SHA-256"
+    case perceptualImage = "Perceptual"
+    case videoKeyframes = "Video Keyframes"
+}
+
+public struct ImageSignature: Hashable, Sendable, Codable {
+    /// Four dihedral rotations (0, 90, 180, 270 degrees) of 64-bit hashes.
+    public let pHashes: [UInt64]
+    public let dHashes: [UInt64]
+    public let wHashes: [UInt64]
+    /// Archived VNFeaturePrintObservation data when available.
+    public let visionPrint: Data?
+    /// Video keyframe pHashes when asset is a video clip.
+    public let videoFrameHashes: [UInt64]
+    public let isCorrupt: Bool
+
+    public init(
+        pHashes: [UInt64],
+        dHashes: [UInt64],
+        wHashes: [UInt64],
+        visionPrint: Data?,
+        videoFrameHashes: [UInt64] = [],
+        isCorrupt: Bool
+    ) {
+        self.pHashes = pHashes
+        self.dHashes = dHashes
+        self.wHashes = wHashes
+        self.visionPrint = visionPrint
+        self.videoFrameHashes = videoFrameHashes
+        self.isCorrupt = isCorrupt
+    }
+
+    public static let corrupt = ImageSignature(
+        pHashes: [],
+        dHashes: [],
+        wHashes: [],
+        visionPrint: nil,
+        videoFrameHashes: [],
+        isCorrupt: true
+    )
+}
+
+public struct CandidateAsset: Identifiable, Hashable, Sendable, Codable {
+    public let id: String // PHAsset.localIdentifier or file URL string
     public let filename: String
     public let pixelWidth: Int
     public let pixelHeight: Int
     public let byteSize: Int64
+    public let duration: TimeInterval
     public let creationDate: Date?
+    public let modificationDate: Date?
+    public let formatFidelity: MediaFormatFidelity
+    public let mediaKind: AssetMediaKind
     public let isFavorite: Bool
+    public let inProtectedAlbum: Bool
     public let hasLocation: Bool
     public let isCorrupt: Bool
+    public let localFileURL: URL?
 
     public init(
         id: String,
@@ -29,28 +143,133 @@ public struct CandidateAsset: Identifiable, Hashable, Sendable {
         pixelWidth: Int,
         pixelHeight: Int,
         byteSize: Int64,
+        duration: TimeInterval = 0,
         creationDate: Date?,
+        modificationDate: Date? = nil,
+        formatFidelity: MediaFormatFidelity? = nil,
+        mediaKind: AssetMediaKind = .photo,
         isFavorite: Bool = false,
+        inProtectedAlbum: Bool = false,
         hasLocation: Bool = false,
-        isCorrupt: Bool = false
+        isCorrupt: Bool = false,
+        localFileURL: URL? = nil
     ) {
         self.id = id
         self.filename = filename
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.byteSize = byteSize
+        self.duration = duration
         self.creationDate = creationDate
+        self.modificationDate = modificationDate
+        self.formatFidelity = formatFidelity ?? MediaFormatFidelity.infer(filename: filename)
+        self.mediaKind = mediaKind
         self.isFavorite = isFavorite
+        self.inProtectedAlbum = inProtectedAlbum
         self.hasLocation = hasLocation
         self.isCorrupt = isCorrupt
+        self.localFileURL = localFileURL
     }
 
     public var pixelCount: Int64 {
         Int64(pixelWidth) * Int64(pixelHeight)
     }
+
+    public var megapixelsText: String {
+        let mp = Double(pixelCount) / 1_000_000.0
+        if mp >= 10 {
+            return String(format: "%.0f MP", mp)
+        } else if mp >= 0.1 {
+            return String(format: "%.1f MP", mp)
+        }
+        return "\(pixelWidth)×\(pixelHeight)"
+    }
 }
 
-public struct KeepPolicy: Sendable, Codable {
+public struct DuplicateGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let matchTier: MatchTier
+    public let similarityPercent: Int
+    public let assets: [CandidateAsset]
+    public var keeperID: String
+    public let stageIDs: [String]
+
+    public init(
+        id: String? = nil,
+        matchTier: MatchTier,
+        similarityPercent: Int,
+        assets: [CandidateAsset],
+        keeperID: String,
+        stageIDs: [String]
+    ) {
+        self.id = id ?? assets.map(\.id).sorted().joined(separator: "|")
+        self.matchTier = matchTier
+        self.similarityPercent = similarityPercent
+        self.assets = assets
+        self.keeperID = keeperID
+        self.stageIDs = stageIDs
+    }
+
+    public func stageableAssets(overrideKeeperID: String? = nil, protectFavorites: Bool = true) -> [CandidateAsset] {
+        let activeKeeper = overrideKeeperID ?? keeperID
+        return assets.filter { asset in
+            guard asset.id != activeKeeper else { return false }
+            if asset.inProtectedAlbum { return false }
+            if protectFavorites && asset.isFavorite { return false }
+            return true
+        }
+    }
+
+    public func reclaimableBytes(overrideKeeperID: String? = nil, protectFavorites: Bool = true) -> Int64 {
+        stageableAssets(overrideKeeperID: overrideKeeperID, protectFavorites: protectFavorites)
+            .reduce(0) { $0 + max(0, $1.byteSize) }
+    }
+}
+
+public struct ScanProgress: Sendable, Equatable {
+    public let phase: String
+    public let completed: Int
+    public let total: Int
+
+    public init(phase: String, completed: Int, total: Int) {
+        self.phase = phase
+        self.completed = completed
+        self.total = total
+    }
+
+    public var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(completed) / Double(total)))
+    }
+}
+
+public struct ScannedItemRecord: Sendable {
+    public let asset: CandidateAsset
+    public let exactSHA256: String?
+    public let signature: ImageSignature
+
+    public init(asset: CandidateAsset, exactSHA256: String?, signature: ImageSignature) {
+        self.asset = asset
+        self.exactSHA256 = exactSHA256
+        self.signature = signature
+    }
+}
+
+public struct ScanSession: Sendable {
+    public let records: [ScannedItemRecord]
+    public let groups: [DuplicateGroup]
+    public let scannedCount: Int
+    public let cacheHitCount: Int
+
+    public init(records: [ScannedItemRecord], groups: [DuplicateGroup], scannedCount: Int, cacheHitCount: Int) {
+        self.records = records
+        self.groups = groups
+        self.scannedCount = scannedCount
+        self.cacheHitCount = cacheHitCount
+    }
+}
+
+public struct KeepPolicy: Sendable, Codable, Equatable {
     public var protectFavorites: Bool
     public var timePreference: TimestampPreference
 
@@ -60,15 +279,29 @@ public struct KeepPolicy: Sendable, Codable {
     }
 
     /// Elects the single keeper ID and returns candidate IDs eligible for staging into "Review Duplicates".
-    /// Guarantees at least one non-corrupt asset remains unselected in every non-empty group.
+    /// Hard safety invariant: at least one non-corrupt asset remains unselected in every non-empty group.
     public func selectDuplicatesToStage(in group: [CandidateAsset]) -> (keeperID: String?, stageIDs: [String]) {
         guard group.count >= 2 else { return (group.first?.id, []) }
 
         let ranked = group.sorted { lhs, rhs in
+            // 1. Corrupt decode guard: intact always beats corrupt.
             if lhs.isCorrupt != rhs.isCorrupt { return !lhs.isCorrupt }
-            if protectFavorites && lhs.isFavorite != rhs.isFavorite { return lhs.isFavorite }
+
+            // 2. Protected locks: Protected album or (when enabled) Favorite.
+            let lhsLocked = lhs.inProtectedAlbum || (protectFavorites && lhs.isFavorite)
+            let rhsLocked = rhs.inProtectedAlbum || (protectFavorites && rhs.isFavorite)
+            if lhsLocked != rhsLocked { return lhsLocked }
+
+            // 3. Resolution (pixel dimensions) first so higher-res beats thumbnails,
+            //    then format fidelity (RAW > Lossless > HEIC > JPEG) & Live Photo pairing at matching resolution.
             if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
+            if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
+            if lhs.mediaKind != rhs.mediaKind { return lhs.mediaKind > rhs.mediaKind }
+
+            // 4. Bitrate / file byte size.
             if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
+
+            // 5. Metadata completeness (GPS) & capture timestamp.
             if lhs.hasLocation != rhs.hasLocation { return lhs.hasLocation }
             if let lDate = lhs.creationDate, let rDate = rhs.creationDate, lDate != rDate {
                 return timePreference == .oldest ? (lDate < rDate) : (lDate > rDate)
@@ -81,9 +314,8 @@ public struct KeepPolicy: Sendable, Codable {
         }
 
         let stageIDs = ranked.dropFirst().compactMap { asset -> String? in
-            if protectFavorites && asset.isFavorite {
-                return nil
-            }
+            if asset.inProtectedAlbum { return nil }
+            if protectFavorites && asset.isFavorite { return nil }
             return asset.id
         }
         return (keeper.id, stageIDs)

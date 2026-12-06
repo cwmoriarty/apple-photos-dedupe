@@ -1,34 +1,66 @@
 # ApplePhotosDedupe
 
-Native macOS Swift application that finds exact and visually similar photos, Live Photos, and videos inside Apple Photos (and local folders), ranks the best copy to keep, and stages duplicate candidates into a **"Review Duplicates"** album in Apple Photos.
+ApplePhotosDedupe is a native macOS app (`macOS 15+`) that finds exact and near-duplicate photos, Live Photos, and videos inside Apple Photos or local folders. It keeps the sharpest copy in each group and adds redundant copies to a **Review Duplicates** album in Apple Photos so nothing is deleted automatically.
 
-## Highlights
+- **Website**: https://cwmoriarty.com/apple-photos-dedupe/
+- **Privacy Policy**: https://cwmoriarty.com/apple-photos-dedupe/privacy.html
+- **Latest Release**: https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest
 
-- **Multi-tier detection** (adapted from Czkawka, digiKam, dupeGuru, jdupes, imagededup, difPy, and VDF):
-  - **Tier 1 (Exact)**: Resource byte size -> `SHA-256` / `CryptoKit` digest over `PHAssetResource` streams.
-  - **Tier 2 (Perceptual Images)**: EXIF orientation normalization + corrupt-decode guard + selectable `pHash` (2D-DCT via Accelerate `vDSP`), `dHash` (gradient), `wHash` (Haar wavelet), and Apple `Vision` (`VNGenerateImageFeaturePrintRequest` cosine distance), with 90°/180°/270° rotation matching.
-  - **Tier 3 (Videos & Live Photos)**: Duration pre-filter -> `VideoToolbox` keyframe sampling -> temporal DCT / multi-frame `pHash` + optional audio sub-clip alignment.
-- **Non-destructive Apple Photos staging**:
-  - Deterministic Keep-Rule ranking picks one keeper per group (Favorites lock, RAW+JPEG awareness, highest resolution/bitrate, EXIF completeness, earliest `creationDate`) and adds only the redundant candidates to the **"Review Duplicates"** album (`PHAssetCollectionChangeRequest`) so you can review or delete them safely inside Apple Photos.
-- **Persistent SQLite WAL cache**: Indexes `PHAsset.localIdentifier` + `modificationDate` so repeat scans only hash new or edited assets.
+## Quick Start for Mac Users
 
-## Build & Run (No Xcode Required)
+1. Download **`ApplePhotosDedupe-1.0.0.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **ApplePhotosDedupe** into **Applications**.
+2. Open **ApplePhotosDedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
+3. Inspect duplicate groups side by side (adjusting the **Similarity** slider or clicking **Loupe Compare** if needed), then click **Stage to Album**.
+4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
+
+To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders are moved to macOS Trash only after you confirm.
+
+## How Keep Rules Work
+
+At least one intact, readable file in every duplicate group always stays untouched as the **Keeper**. Ties break in this fixed order:
+
+1. **Protected locks**: Favorites and photos inside any user-selected **Protected Albums** are locked and never staged.
+2. **Decode health**: Corrupt or unreadable files are flagged and never chosen as keeper.
+3. **Resolution and format fidelity**: Higher pixel count wins first, followed by lossless fidelity (`RAW > PNG/TIFF > HEIC > JPEG`) and paired Live Photos over flattened stills.
+4. **File size and metadata**: Higher byte size, presence of GPS coordinates, and original capture timestamp (`Oldest` by default, or `Newest`).
+
+You can override the chosen keeper in any group with one click (**Set as Keeper**).
+
+## Privacy and Security
+
+- Runs inside the **macOS App Sandbox** with zero network entitlements, zero telemetry, and zero third-party dependencies.
+- **Allow iCloud downloads** is off by default so Macs using *Optimize Mac Storage* do not download originals from iCloud unless you turn it on.
+- Hashes are cached locally in `~/Library/Containers/com.cwmoriarty.apple-photos-dedupe/Data/Library/Application Support/ApplePhotosDedupe/hash_cache_v1.sqlite` (SQLite WAL mode) so repeat scans only process new or edited items.
+
+## Build from Source
+
+Run the unit and integration test suite:
 
 ```bash
 swift test
-swift build
-SIGNING_MODE=adhoc ./Scripts/package_app.sh debug
+```
+
+Package and launch an ad-hoc signed local app bundle (no Xcode project required):
+
+```bash
+SIGNING_MODE=adhoc ./Scripts/package_app.sh release
 open ./ApplePhotosDedupe.app
 ```
 
-## Release & TestFlight
+Build a Universal (`arm64` and `x86_64`) Developer ID signed and Apple-notarized release in `dist/`:
 
 ```bash
-# Universal Developer ID signed & notarized DMG + ZIP in dist/
 ./Scripts/sign-and-notarize.sh
+```
 
-# Universal Mac App Store signed .pkg uploaded to TestFlight
+Archive and upload a Mac App Store / TestFlight build:
+
+```bash
 ./Scripts/upload_testflight.sh
 ```
 
-See [SPEC.md](SPEC.md) for the full architecture and algorithm pipeline.
+See [SPEC.md](SPEC.md) for the detection pipeline and architecture details.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

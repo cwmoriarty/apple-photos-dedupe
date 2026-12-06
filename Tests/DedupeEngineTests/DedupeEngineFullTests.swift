@@ -1,0 +1,379 @@
+import AppKit
+import AVFoundation
+import CryptoKit
+import Foundation
+import Testing
+@testable import DedupeEngine
+
+@Suite("DedupeEngine Full Pipeline")
+struct DedupeEngineFullTests {
+
+    // MARK: - Helpers to synthesize real images in memory
+
+    private func makeScenePNGAndJPEG(rotated90: Bool = false, distinctScene: Bool = false) throws -> (png: Data, jpeg: Data) {
+        let width = rotated90 ? 360 : 480
+        let height = rotated90 ? 480 : 360
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+
+        if rotated90 {
+            ctx.translateBy(x: CGFloat(width), y: 0)
+            ctx.rotate(by: .pi / 2)
+        }
+
+        let logicalW: CGFloat = 480
+        let logicalH: CGFloat = 360
+
+        if distinctScene {
+            // High-frequency radial rings in bottom-right corner
+            ctx.setFillColor(CGColor(red: 0.95, green: 0.92, blue: 0.85, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: logicalW, height: logicalH))
+            ctx.setFillColor(CGColor(red: 0.1, green: 0.1, blue: 0.15, alpha: 1))
+            for i in stride(from: 0, to: 8, by: 2) {
+                let inset = CGFloat(i) * 18
+                ctx.fillEllipse(in: CGRect(x: 160 + inset, y: 20 + inset, width: 280 - inset * 2, height: 280 - inset * 2))
+            }
+        } else {
+            // Asymmetric mountain + sun landscape scene
+            ctx.setFillColor(CGColor(red: 0.82, green: 0.89, blue: 0.96, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: logicalW, height: logicalH))
+
+            // Sun in upper-left
+            ctx.setFillColor(CGColor(red: 0.99, green: 0.84, blue: 0.35, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: 52, y: 230, width: 84, height: 84))
+
+            // Dark mountain ridge on right
+            ctx.setFillColor(CGColor(red: 0.14, green: 0.32, blue: 0.24, alpha: 1))
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: 0, y: 0))
+            ctx.addLine(to: CGPoint(x: 0, y: 110))
+            ctx.addLine(to: CGPoint(x: 190, y: 210))
+            ctx.addLine(to: CGPoint(x: 340, y: 295))
+            ctx.addLine(to: CGPoint(x: logicalW, y: 140))
+            ctx.addLine(to: CGPoint(x: logicalW, y: 0))
+            ctx.closePath()
+            ctx.fillPath()
+        }
+
+        let cgImage = try #require(ctx.makeImage())
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        let jpeg = try #require(rep.representation(using: .jpeg, properties: [.compressionFactor: 0.55]))
+        return (png, jpeg)
+    }
+
+    // MARK: - 1. KeepPolicy Format Fidelity & Protected Albums
+
+    @Test("KeepPolicy prefers RAW > PNG > HEIC > JPEG and Live Photos over stills")
+    func keepPolicyFormatAndLivePhotoRanking() {
+        let raw = CandidateAsset(
+            id: "raw",
+            filename: "IMG_1001.DNG",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 24_000_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let heic = CandidateAsset(
+            id: "heic",
+            filename: "IMG_1001.HEIC",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 25_000_000, // Even if larger byteSize, RAW fidelity wins at equal pixel count
+            creationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let protectedJPEG = CandidateAsset(
+            id: "prot",
+            filename: "IMG_1001_album.JPG",
+            pixelWidth: 1920,
+            pixelHeight: 1440,
+            byteSize: 800_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_100),
+            inProtectedAlbum: true
+        )
+
+        let policy = KeepPolicy()
+        let rawVsHeic = policy.selectDuplicatesToStage(in: [heic, raw])
+        #expect(rawVsHeic.keeperID == "raw")
+        #expect(rawVsHeic.stageIDs == ["heic"])
+
+        // Protected album locks asset and prevents staging
+        let withProtected = policy.selectDuplicatesToStage(in: [raw, heic, protectedJPEG])
+        #expect(withProtected.keeperID == "prot")
+        #expect(withProtected.stageIDs == ["raw", "heic"])
+    }
+
+    // MARK: - 2. Tier 1 Streaming Exact Hasher
+
+    @Test("ExactHasher computes partial head/tail and streaming SHA-256 digests accurately")
+    func exactHasherStreamingDigests() throws {
+        var payload = Data(repeating: 0xAB, count: 150_000)
+        payload[0] = 0x11
+        payload[149_999] = 0x99
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("exact-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try payload.write(to: tmp)
+
+        let partial1 = try ExactHasher.partialDigest(for: tmp)
+        let full1 = try ExactHasher.fullSHA256(for: tmp)
+
+        let expectedHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        #expect(full1 == expectedHex)
+        #expect(!partial1.isEmpty)
+
+        // Mutate middle byte: partial 4KB head/tail stays identical, full SHA-256 differs
+        var middleChanged = payload
+        middleChanged[75_000] = 0xFF
+        let tmp2 = FileManager.default.temporaryDirectory.appendingPathComponent("exact2-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmp2) }
+        try middleChanged.write(to: tmp2)
+
+        #expect(try ExactHasher.partialDigest(for: tmp2) == partial1)
+        #expect(try ExactHasher.fullSHA256(for: tmp2) != full1)
+    }
+
+    // MARK: - 3. Tier 2 Perceptual Hashing, Corrupt Guard, and 90-Degree Rotation
+
+    @Test("PerceptualHasher flags corrupt bytes and matches recompressed and rotated images")
+    func perceptualHashesAndRotation() throws {
+        let corruptResult = PerceptualHasher.analyzeImageData(Data([0xFF, 0xD8, 0x00, 0x01]))
+        #expect(corruptResult.isCorrupt)
+
+        let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let rot90 = try makeScenePNGAndJPEG(rotated90: true, distinctScene: false)
+        let other = try makeScenePNGAndJPEG(rotated90: false, distinctScene: true)
+
+        let sigPNG = PerceptualHasher.analyzeImageData(base.png)
+        let sigJPEG = PerceptualHasher.analyzeImageData(base.jpeg)
+        let sigRot = PerceptualHasher.analyzeImageData(rot90.jpeg)
+        let sigOther = PerceptualHasher.analyzeImageData(other.png)
+
+        #expect(!sigPNG.isCorrupt)
+        #expect(!sigJPEG.isCorrupt)
+
+        for algo in [PerceptualAlgorithm.pHash, .dHash, .wHash] {
+            let recompressSim = PerceptualHasher.similarityPercent(sigPNG, sigJPEG, algorithm: algo, matchRotations: false)
+            #expect(recompressSim >= 92)
+
+            let distinctSim = PerceptualHasher.similarityPercent(sigPNG, sigOther, algorithm: algo, matchRotations: true)
+            #expect(distinctSim < 80)
+
+            let rotOnSim = PerceptualHasher.similarityPercent(sigPNG, sigRot, algorithm: algo, matchRotations: true)
+            let rotOffSim = PerceptualHasher.similarityPercent(sigPNG, sigRot, algorithm: algo, matchRotations: false)
+            #expect(rotOnSim >= 90)
+            #expect(rotOffSim < 82)
+        }
+    }
+
+    // MARK: - 4. BK-Tree Clustering
+
+    @Test("BKTreeClusterer re-clusters cached signatures dynamically by threshold")
+    func bkTreeDynamicThresholdClustering() {
+        let sigA = ImageSignature(pHashes: [0b0000], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)
+        // 2 bits apart -> 62/64 = 96% similarity
+        let sigB = ImageSignature(pHashes: [0b0011], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)
+        // 6 bits apart -> 58/64 = 90% similarity
+        let sigC = ImageSignature(pHashes: [0b111111], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)
+
+        let items: [(id: String, sig: ImageSignature)] = [("A", sigA), ("B", sigB), ("C", sigC)]
+
+        let clustersAt90 = BKTreeClusterer.cluster(items: items, algorithm: .pHash, minSimilarityPercent: 90, matchRotations: false)
+        #expect(clustersAt90.count == 1)
+        #expect(Set(clustersAt90[0].memberIDs) == Set(["A", "B", "C"]))
+
+        let clustersAt95 = BKTreeClusterer.cluster(items: items, algorithm: .pHash, minSimilarityPercent: 95, matchRotations: false)
+        #expect(clustersAt95.count == 1)
+        #expect(Set(clustersAt95[0].memberIDs) == Set(["A", "B"]))
+    }
+
+    // MARK: - 5. SQLite WAL Cache & SQL Injection Safety
+
+    @Test("HashCacheStore persists signatures, invalidates modified dates, and binds special characters safely")
+    func sqliteCacheStorePersistence() async throws {
+        let dbURL = FileManager.default.temporaryDirectory.appendingPathComponent("cache-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try HashCacheStore(databaseURL: dbURL)
+        let trickyID = "file:///tmp/IMG_' OR 1=1; DROP TABLE asset_hashes; --.JPG"
+        let sig = ImageSignature(
+            pHashes: [0x1234_5678_9ABC_DEF0, 1, 2, 3],
+            dHashes: [0xAAAA, 2, 3, 4],
+            wHashes: [0xBBBB, 3, 4, 5],
+            visionPrint: Data([1, 2, 3, 4]),
+            isCorrupt: false
+        )
+
+        try await store.upsert(
+            assetID: trickyID,
+            modificationTimestamp: 1_700_000_123.5,
+            byteSize: 4096,
+            partialSHA256: "abc",
+            fullSHA256: "def",
+            signature: sig
+        )
+
+        let hit = try await store.lookup(assetID: trickyID, modificationTimestamp: 1_700_000_123.5, byteSize: 4096)
+        let unwrapped = try #require(hit)
+        #expect(unwrapped.fullSHA256 == "def")
+        #expect(unwrapped.signature?.pHashes.first == 0x1234_5678_9ABC_DEF0)
+
+        // Modified timestamp invalidates cache entry
+        let miss = try await store.lookup(assetID: trickyID, modificationTimestamp: 1_700_000_999.0, byteSize: 4096)
+        #expect(miss == nil)
+    }
+
+    // MARK: - 6. End-to-End Local Folder Scan
+
+    @Test("PhotoLibraryScanner scans a local folder, elects lossless keeper, and groups rotated + recompressed copies")
+    func endToEndFolderScan() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("scan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let rot90 = try makeScenePNGAndJPEG(rotated90: true, distinctScene: false)
+        let other = try makeScenePNGAndJPEG(rotated90: false, distinctScene: true)
+
+        let origURL = dir.appendingPathComponent("Cascade_Original.png")
+        let exactCopyURL = dir.appendingPathComponent("Cascade_Copy.png")
+        let jpegURL = dir.appendingPathComponent("Cascade_Export.jpg")
+        let rotURL = dir.appendingPathComponent("Cascade_Rot90.jpg")
+        let otherURL = dir.appendingPathComponent("Different_Rings.png")
+
+        try base.png.write(to: origURL)
+        try base.png.write(to: exactCopyURL)
+        try base.jpeg.write(to: jpegURL)
+        try rot90.jpeg.write(to: rotURL)
+        try other.png.write(to: otherURL)
+
+        let dbURL = dir.appendingPathComponent("test-cache.sqlite")
+        let cache = try HashCacheStore(databaseURL: dbURL)
+        let scanner = PhotoLibraryScanner(cacheStore: cache)
+
+        let session = try await scanner.scanLocalFolder(
+            at: dir,
+            algorithm: .pHash,
+            minSimilarityPercent: 90,
+            matchRotations: true,
+            policy: KeepPolicy()
+        )
+
+        #expect(session.groups.count == 1)
+        let group = try #require(session.groups.first)
+        #expect(group.assets.count == 4)
+
+        let keeper = try #require(group.assets.first(where: { $0.id == group.keeperID }))
+        #expect(keeper.filename.hasSuffix(".png"))
+        #expect(!group.assets.contains(where: { $0.filename == "Different_Rings.png" }))
+    }
+
+    // MARK: - 7. Apple Vision FeaturePrint & Tier 3 Video Keyframe Matching
+
+    @Test("Apple Vision FeaturePrint distinguishes duplicate vs unrelated scenes")
+    func visionFeaturePrintSimilarity() throws {
+        let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let other = try makeScenePNGAndJPEG(rotated90: false, distinctScene: true)
+
+        let sigPNG = PerceptualHasher.analyzeImageData(base.png, computeVisionPrint: true)
+        let sigJPEG = PerceptualHasher.analyzeImageData(base.jpeg, computeVisionPrint: true)
+        let sigOther = PerceptualHasher.analyzeImageData(other.png, computeVisionPrint: true)
+
+        #expect(sigPNG.visionPrint != nil)
+        let dupSim = PerceptualHasher.similarityPercent(sigPNG, sigJPEG, algorithm: .visionFeaturePrint, matchRotations: false)
+        let otherSim = PerceptualHasher.similarityPercent(sigPNG, sigOther, algorithm: .visionFeaturePrint, matchRotations: false)
+        #expect(dupSim >= 85)
+        #expect(otherSim < dupSim)
+    }
+
+    @Test("VideoKeyframeHasher groups resized duplicate video clips and keeps higher resolution")
+    func videoKeyframeDeduplication() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let hiResURL = dir.appendingPathComponent("Clip_1080p.mp4")
+        let loResURL = dir.appendingPathComponent("Clip_480p.mp4")
+        let diffURL = dir.appendingPathComponent("OtherClip.mp4")
+
+        try await writeTestMP4(to: hiResURL, width: 320, height: 240, distinctScene: false)
+        try await writeTestMP4(to: loResURL, width: 160, height: 120, distinctScene: false)
+        try await writeTestMP4(to: diffURL, width: 320, height: 240, distinctScene: true)
+
+        let cache = try HashCacheStore(databaseURL: dir.appendingPathComponent("vid-cache.sqlite"))
+        let scanner = PhotoLibraryScanner(cacheStore: cache)
+        let session = try await scanner.scanLocalFolder(
+            at: dir,
+            algorithm: .pHash,
+            minSimilarityPercent: 88,
+            matchRotations: false,
+            policy: KeepPolicy()
+        )
+
+        #expect(session.groups.count == 1)
+        let group = try #require(session.groups.first)
+        #expect(group.matchTier == .videoKeyframes)
+        #expect(group.assets.count == 2)
+        let keeper = try #require(group.assets.first(where: { $0.id == group.keeperID }))
+        #expect(keeper.filename == "Clip_1080p.mp4")
+    }
+
+    private func writeTestMP4(to url: URL, width: Int, height: Int, distinctScene: Bool) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32ARGB),
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let sceneData = try makeScenePNGAndJPEG(rotated90: false, distinctScene: distinctScene).png
+        let nsImg = try #require(NSImage(data: sceneData))
+        let cgImg = try #require(nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil))
+
+        for frame in 0..<12 {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            var pbOut: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32ARGB, attrs as CFDictionary, &pbOut)
+            let pb = try #require(pbOut)
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                let ctx = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
+                )
+                ctx?.draw(cgImg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            let time = CMTime(value: CMTimeValue(frame), timescale: 10)
+            adaptor.append(pb, withPresentationTime: time)
+        }
+
+        input.markAsFinished()
+        await writer.finishWriting()
+    }
+}

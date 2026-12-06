@@ -163,6 +163,10 @@ if [[ -d "$APP_RESOURCES_DIR" ]]; then
   cp -R "$APP_RESOURCES_DIR/." "$APP/Contents/Resources/"
 fi
 
+if [[ -f "$ROOT/Resources/PrivacyInfo.xcprivacy" ]]; then
+  cp "$ROOT/Resources/PrivacyInfo.xcprivacy" "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
+fi
+
 # SwiftPM resource bundles are emitted next to the built binary.
 shopt -s nullglob
 SWIFTPM_BUNDLES=("${BIN_DIR}/"*.bundle)
