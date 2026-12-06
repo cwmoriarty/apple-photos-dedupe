@@ -558,9 +558,13 @@ public actor PhotoLibraryScanner {
                     }
                 } else {
                     // Safety invariant: PhotoKit hands off an immutable AVComposition snapshot once to resultHandler.
-                    nonisolated(unsafe) let composition = avAsset
+                    final class AssetTransfer: @unchecked Sendable {
+                        let asset: AVAsset
+                        init(_ asset: AVAsset) { self.asset = asset }
+                    }
+                    let transfer = AssetTransfer(avAsset)
                     Task {
-                        let sig = await VideoKeyframeHasher.analyzeAVAsset(composition).signature
+                        let sig = await VideoKeyframeHasher.analyzeAVAsset(transfer.asset).signature
                         continuation.resume(returning: sig)
                     }
                 }
