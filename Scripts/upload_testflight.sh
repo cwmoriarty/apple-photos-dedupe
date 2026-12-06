@@ -82,8 +82,6 @@ targets:
     dependencies:
       - package: ApplePhotosDedupePkg
         product: DedupeEngine
-    entitlements:
-      path: ../../Config/AppStore.entitlements
     settings:
       PRODUCT_NAME: "${APP_NAME}"
       PRODUCT_BUNDLE_IDENTIFIER: "${BUNDLE_ID}"
