@@ -36,9 +36,9 @@ struct ApplePhotosDedupeApp: App {
     @State private var viewModel = ScanViewModel()
 
     var body: some Scene {
-        WindowGroup("ApplePhotosDedupe") {
+        WindowGroup("PhotosDedupe") {
             MainWorkspaceView(viewModel: viewModel)
-                .frame(minWidth: 1020, minHeight: 660)
+                .frame(minWidth: 1040, minHeight: 680)
                 .tint(EcosystemPalette.accent)
                 .task {
                     await viewModel.loadUserAlbumsIfAuthorized()
@@ -55,10 +55,10 @@ struct MainWorkspaceView: View {
     var body: some View {
         NavigationSplitView {
             SidebarControlsView(viewModel: viewModel)
-                .navigationSplitViewColumnWidth(min: 252, ideal: 272, max: 310)
+                .navigationSplitViewColumnWidth(min: 256, ideal: 276, max: 316)
         } content: {
             GroupListColumnView(viewModel: viewModel)
-                .navigationSplitViewColumnWidth(min: 250, ideal: 290, max: 350)
+                .navigationSplitViewColumnWidth(min: 256, ideal: 296, max: 360)
         } detail: {
             DetailColumnContainerView(
                 viewModel: viewModel,
@@ -124,7 +124,7 @@ struct MainWorkspaceView: View {
                     viewModel: viewModel,
                     group: group,
                     keeper: keeper,
-                    candidate: candidate
+                    initialCandidate: candidate
                 )
             }
         }
@@ -201,16 +201,23 @@ struct SidebarControlsView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Keep Rules & Safety")
+                    Text("Keep Rules and Safety")
                         .font(.subheadline.weight(.medium))
 
                     Toggle("Never stage Favorites", isOn: $viewModel.protectFavorites)
                         .font(.callout)
 
                     if viewModel.sourceMode == .photosLibrary {
-                        Toggle("Allow iCloud downloads", isOn: $viewModel.allowICloudDownloads)
-                            .font(.callout)
-                            .help("Off by default so Optimize Mac Storage items stay in iCloud unless needed.")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Allow iCloud downloads", isOn: $viewModel.allowICloudDownloads)
+                                .font(.callout)
+                                .help("Off by default so Optimize Mac Storage items stay in iCloud unless needed.")
+                            if viewModel.needsICloudRescanHint {
+                                Text("Run Scan Photos again to apply this iCloud setting.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                     }
 
                     Picker("Tie-breaker", selection: $viewModel.timePreference) {
@@ -265,6 +272,9 @@ struct SummaryStatsCard: View {
             if viewModel.cacheHitCount > 0 {
                 SummaryMetricRow(label: "SQLite cache hits", value: "\(viewModel.cacheHitCount)")
             }
+            if viewModel.skippedICloudCount > 0 {
+                SummaryMetricRow(label: "iCloud-only skipped", value: "\(viewModel.skippedICloudCount)")
+            }
             SummaryMetricRow(label: "Duplicate groups", value: "\(viewModel.groups.count)")
             SummaryMetricRow(label: "Candidates to stage", value: "\(viewModel.totalStageableCount)")
             SummaryMetricRow(
@@ -309,7 +319,25 @@ struct GroupListColumnView: View {
     @Bindable var viewModel: ScanViewModel
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if !viewModel.groups.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Sort")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Sort", selection: $viewModel.sortOrder) {
+                        ForEach(GroupSortOrder.allCases) { order in
+                            Text(order.rawValue).tag(order)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider()
+            }
+
             if viewModel.groups.isEmpty {
                 ContentUnavailableView(
                     viewModel.hasCompletedScan ? "No Duplicates Found" : "No Groups Yet",
@@ -340,6 +368,10 @@ struct GroupListRowView: View {
         return group.assets.first(where: { $0.id == kID }) ?? group.assets.first
     }
 
+    private var fullyStaged: Bool {
+        viewModel.isGroupFullyStaged(group)
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             if let keeper {
@@ -349,9 +381,16 @@ struct GroupListRowView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(keeper?.filename ?? "Duplicate Group")
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(keeper?.filename ?? "Duplicate Group")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    if fullyStaged {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(EcosystemPalette.accent)
+                    }
+                }
                 HStack(spacing: 6) {
                     Text(group.matchTier == .exactSHA256 ? "Exact" : "\(group.similarityPercent)%")
                         .font(.caption2.monospacedDigit().weight(.medium))
@@ -361,13 +400,12 @@ struct GroupListRowView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text(
-                        ByteCountFormatter.string(
-                            fromByteCount: group.reclaimableBytes(
-                                overrideKeeperID: viewModel.activeKeeperID(for: group),
-                                protectFavorites: viewModel.protectFavorites
-                            ),
-                            countStyle: .file
-                        )
+                        fullyStaged
+                            ? "Staged"
+                            : ByteCountFormatter.string(
+                                fromByteCount: viewModel.reclaimableBytes(for: group),
+                                countStyle: .file
+                            )
                     )
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -375,6 +413,7 @@ struct GroupListRowView: View {
             }
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -497,7 +536,7 @@ struct EmptyScanLandingView: View {
                 viewModel.startScan()
             } label: {
                 Label(
-                    viewModel.sourceMode == .photosLibrary ? "Scan Apple Photos" : "Choose Folder & Scan",
+                    viewModel.sourceMode == .photosLibrary ? "Scan Apple Photos" : "Choose Folder and Scan",
                     systemImage: "magnifyingglass"
                 )
                 .padding(.horizontal, 8)
@@ -562,6 +601,10 @@ struct GroupContactSheetView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(viewModel.isStaging)
+                    } else if viewModel.isGroupFullyStaged(group) {
+                        Label("Staged in Review Duplicates", systemImage: "checkmark.circle.fill")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(EcosystemPalette.accent)
                     }
                 }
 
@@ -608,6 +651,14 @@ struct AssetContactCardView: View {
         !isKeeper && (asset.inProtectedAlbum || (viewModel.protectFavorites && asset.isFavorite))
     }
 
+    private var isExcluded: Bool {
+        !isKeeper && viewModel.isExcluded(asset)
+    }
+
+    private var isStaged: Bool {
+        !isKeeper && viewModel.isStaged(asset)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             AssetThumbnailView(viewModel: viewModel, asset: asset, pixelSize: 560)
@@ -628,9 +679,11 @@ struct AssetContactCardView: View {
             HStack(spacing: 6) {
                 Text("\(asset.pixelWidth)×\(asset.pixelHeight) (\(asset.megapixelsText))")
                 Text("·")
-                Text(asset.formatFidelity.label)
-                Text("·")
-                Text(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))
+                Text(asset.formatLabel)
+                if asset.byteSize > 0 {
+                    Text("·")
+                    Text(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))
+                }
                 if asset.isFavorite {
                     Text("· Favorite")
                 }
@@ -643,7 +696,7 @@ struct AssetContactCardView: View {
             .lineLimit(1)
 
             if asset.isCorrupt {
-                Label("Corrupt or unreadable image data — cannot be keeper", systemImage: "exclamationmark.octagon")
+                Label("Corrupt or unreadable media — cannot be keeper", systemImage: "exclamationmark.octagon")
                     .font(.caption2)
                     .foregroundStyle(.red)
             } else if !isKeeper {
@@ -653,15 +706,47 @@ struct AssetContactCardView: View {
                     }
                     .controlSize(.small)
 
-                    Button("Compare with Keeper") {
+                    Button("Compare") {
                         onCompare()
                     }
                     .controlSize(.small)
+
+                    if !isProtectedNonKeeper && !isStaged {
+                        Button(isExcluded ? "Include" : "Skip") {
+                            viewModel.toggleExclusion(for: asset)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    if asset.localFileURL != nil {
+                        Spacer()
+                        Button {
+                            viewModel.revealInFinder(asset)
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .controlSize(.small)
+                        .help("Show in Finder")
+                        .accessibilityLabel("Show \(asset.filename) in Finder")
+                    }
                 }
             } else {
-                Text("Locked as group keeper — stays untouched.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Locked as group keeper — stays untouched.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if asset.localFileURL != nil {
+                        Spacer()
+                        Button {
+                            viewModel.revealInFinder(asset)
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .controlSize(.small)
+                        .help("Show in Finder")
+                        .accessibilityLabel("Show \(asset.filename) in Finder")
+                    }
+                }
             }
         }
         .padding(12)
@@ -676,6 +761,36 @@ struct AssetContactCardView: View {
                     lineWidth: isKeeper ? 2 : 1
                 )
         )
+        .contextMenu {
+            if !isKeeper && !asset.isCorrupt {
+                Button("Set as Keeper") {
+                    viewModel.setKeeper(asset, in: group)
+                }
+                Button("Compare with Keeper") {
+                    onCompare()
+                }
+                if !isProtectedNonKeeper && !isStaged {
+                    Button(isExcluded ? "Include in Staging" : "Skip Staging (Keep Both)") {
+                        viewModel.toggleExclusion(for: asset)
+                    }
+                }
+            }
+            if asset.localFileURL != nil {
+                Button("Show in Finder") {
+                    viewModel.revealInFinder(asset)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(asset.filename), \(statusAccessibilityText), \(asset.pixelWidth) by \(asset.pixelHeight), \(asset.formatLabel)")
+    }
+
+    private var statusAccessibilityText: String {
+        if isKeeper { return "Keeper" }
+        if isStaged { return "Already staged" }
+        if isProtectedNonKeeper { return "Protected" }
+        if isExcluded { return "Skipped" }
+        return viewModel.sourceMode == .photosLibrary ? "Candidate to stage" : "Candidate for Trash"
     }
 
     @ViewBuilder
@@ -691,8 +806,27 @@ struct AssetContactCardView: View {
             .background(EcosystemPalette.accent)
             .foregroundStyle(EcosystemPalette.onAccent)
             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        } else if isStaged {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle")
+                Text("Staged")
+            }
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(EcosystemPalette.softTint)
+            .foregroundStyle(EcosystemPalette.accent)
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         } else if isProtectedNonKeeper {
             Text("Protected")
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.15))
+                .foregroundStyle(.secondary)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        } else if isExcluded {
+            Text("Skipped")
                 .font(.caption2.weight(.medium))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
@@ -715,16 +849,25 @@ struct AssetThumbnailView: View {
     let viewModel: ScanViewModel
     let asset: CandidateAsset
     let pixelSize: Int
+    var contentMode: ContentMode = .fill
     @State private var image: NSImage?
 
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(Color.primary.opacity(0.05))
+            if contentMode == .fill {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.05))
+            }
             if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
+                if contentMode == .fit {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
             } else if asset.isCorrupt {
                 Image(systemName: "photo.badge.exclamationmark")
                     .font(.title2)
@@ -734,7 +877,7 @@ struct AssetThumbnailView: View {
                     .controlSize(.small)
             }
         }
-        .task(id: asset.id) {
+        .task(id: "\(asset.id):\(pixelSize)") {
             image = await viewModel.thumbnail(for: asset, targetPixelSize: pixelSize)
         }
     }
@@ -746,18 +889,73 @@ struct LoupeComparisonSheet: View {
     let viewModel: ScanViewModel
     let group: DuplicateGroup
     let keeper: CandidateAsset
-    let candidate: CandidateAsset
+    let initialCandidate: CandidateAsset
 
     @Environment(\.dismiss) private var dismiss
+    @State private var activeCandidateID: String
     @State private var zoom: CGFloat = 1.0
+    @State private var pinchStartZoom: CGFloat?
     @State private var panOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize = .zero
 
+    init(
+        viewModel: ScanViewModel,
+        group: DuplicateGroup,
+        keeper: CandidateAsset,
+        initialCandidate: CandidateAsset
+    ) {
+        self.viewModel = viewModel
+        self.group = group
+        self.keeper = keeper
+        self.initialCandidate = initialCandidate
+        self._activeCandidateID = State(initialValue: initialCandidate.id)
+    }
+
+    private var candidates: [CandidateAsset] {
+        group.assets.filter { $0.id != keeper.id }
+    }
+
+    private var activeCandidate: CandidateAsset {
+        candidates.first(where: { $0.id == activeCandidateID }) ?? initialCandidate
+    }
+
+    private var activeCandidateIndex: Int {
+        candidates.firstIndex(where: { $0.id == activeCandidate.id }) ?? 0
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 Text("Side-by-Side Loupe")
                     .font(.headline.weight(.medium))
+
+                if candidates.count > 1 {
+                    Divider()
+                        .frame(height: 18)
+                    HStack(spacing: 6) {
+                        Button {
+                            let prev = (activeCandidateIndex - 1 + candidates.count) % candidates.count
+                            activeCandidateID = candidates[prev].id
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel("Previous candidate")
+
+                        Text("Candidate \(activeCandidateIndex + 1) of \(candidates.count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        Button {
+                            let next = (activeCandidateIndex + 1) % candidates.count
+                            activeCandidateID = candidates[next].id
+                        } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel("Next candidate")
+                    }
+                }
 
                 Divider()
                     .frame(height: 18)
@@ -766,12 +964,25 @@ struct LoupeComparisonSheet: View {
                     Text("Zoom")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Slider(value: $zoom, in: 1.0...4.0, step: 0.25)
-                        .frame(width: 140)
+                    Slider(
+                        value: Binding(
+                            get: { zoom },
+                            set: { newVal in
+                                zoom = newVal
+                                if newVal <= 1.01 {
+                                    panOffset = .zero
+                                    dragStartOffset = .zero
+                                }
+                            }
+                        ),
+                        in: 1.0...4.0,
+                        step: 0.25
+                    )
+                    .frame(width: 130)
                     Text(String(format: "%.2f×", zoom))
                         .font(.caption.monospacedDigit())
                         .frame(width: 40, alignment: .trailing)
-                    if zoom > 1.0 || panOffset != .zero {
+                    if zoom > 1.01 || panOffset != .zero {
                         Button("Reset") {
                             zoom = 1.0
                             panOffset = .zero
@@ -783,9 +994,9 @@ struct LoupeComparisonSheet: View {
 
                 Spacer()
 
-                if !candidate.isCorrupt {
-                    Button("Make \(candidate.filename) Keeper") {
-                        viewModel.setKeeper(candidate, in: group)
+                if !activeCandidate.isCorrupt {
+                    Button("Make \(activeCandidate.filename) Keeper") {
+                        viewModel.setKeeper(activeCandidate, in: group)
                         dismiss()
                     }
                 }
@@ -808,40 +1019,59 @@ struct LoupeComparisonSheet: View {
                     isKeeper: true,
                     zoom: zoom,
                     panOffset: panOffset,
-                    onDrag: { translation in
-                        panOffset = CGSize(
-                            width: dragStartOffset.width + translation.width,
-                            height: dragStartOffset.height + translation.height
-                        )
-                    },
-                    onDragEnd: {
-                        dragStartOffset = panOffset
-                    }
+                    onDrag: handleDrag,
+                    onDragEnd: handleDragEnd,
+                    onMagnify: handleMagnify,
+                    onMagnifyEnd: handleMagnifyEnd
                 )
 
                 Divider()
 
                 LoupePaneView(
                     viewModel: viewModel,
-                    asset: candidate,
+                    asset: activeCandidate,
                     roleLabel: "Candidate",
                     isKeeper: false,
                     zoom: zoom,
                     panOffset: panOffset,
-                    onDrag: { translation in
-                        panOffset = CGSize(
-                            width: dragStartOffset.width + translation.width,
-                            height: dragStartOffset.height + translation.height
-                        )
-                    },
-                    onDragEnd: {
-                        dragStartOffset = panOffset
-                    }
+                    onDrag: handleDrag,
+                    onDragEnd: handleDragEnd,
+                    onMagnify: handleMagnify,
+                    onMagnifyEnd: handleMagnifyEnd
                 )
             }
-            .frame(minWidth: 880, minHeight: 520)
+            .frame(minWidth: 920, minHeight: 540)
         }
         .tint(EcosystemPalette.accent)
+    }
+
+    private func handleDrag(_ translation: CGSize) {
+        guard zoom > 1.01 else { return }
+        panOffset = CGSize(
+            width: dragStartOffset.width + translation.width,
+            height: dragStartOffset.height + translation.height
+        )
+    }
+
+    private func handleDragEnd() {
+        dragStartOffset = panOffset
+    }
+
+    private func handleMagnify(_ magnification: CGFloat) {
+        let base = pinchStartZoom ?? zoom
+        if pinchStartZoom == nil {
+            pinchStartZoom = zoom
+        }
+        let clamped = min(4.0, max(1.0, base * magnification))
+        zoom = clamped
+        if clamped <= 1.01 {
+            panOffset = .zero
+            dragStartOffset = .zero
+        }
+    }
+
+    private func handleMagnifyEnd() {
+        pinchStartZoom = nil
     }
 }
 
@@ -854,13 +1084,15 @@ struct LoupePaneView: View {
     let panOffset: CGSize
     let onDrag: (CGSize) -> Void
     let onDragEnd: () -> Void
+    let onMagnify: (CGFloat) -> Void
+    let onMagnifyEnd: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack {
-                Color.black.opacity(0.88)
-                AssetThumbnailView(viewModel: viewModel, asset: asset, pixelSize: 1400)
-                    .aspectRatio(contentMode: .fit)
+                Color.black.opacity(0.90)
+                AssetThumbnailView(viewModel: viewModel, asset: asset, pixelSize: 1600, contentMode: .fit)
+                    .padding(12)
                     .scaleEffect(zoom)
                     .offset(panOffset)
             }
@@ -871,6 +1103,11 @@ struct LoupePaneView: View {
                     .onChanged { val in onDrag(val.translation) }
                     .onEnded { _ in onDragEnd() }
             )
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { val in onMagnify(val.magnification) }
+                    .onEnded { _ in onMagnifyEnd() }
+            )
 
             HStack {
                 Text(roleLabel)
@@ -880,12 +1117,20 @@ struct LoupePaneView: View {
                     .font(.system(.caption, design: .monospaced))
                     .lineLimit(1)
                 Spacer()
-                Text("\(asset.pixelWidth)×\(asset.pixelHeight) · \(asset.formatFidelity.label) · \(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))")
+                Text(metadataText)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
             .padding(12)
             .background(Color(nsColor: .windowBackgroundColor))
         }
+    }
+
+    private var metadataText: String {
+        let dims = "\(asset.pixelWidth)×\(asset.pixelHeight) · \(asset.formatLabel)"
+        if asset.byteSize > 0 {
+            return "\(dims) · \(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))"
+        }
+        return dims
     }
 }

@@ -15,7 +15,7 @@ public enum TimestampPreference: String, CaseIterable, Sendable, Codable {
 
 public enum MediaFormatFidelity: Int, Comparable, Sendable, Codable {
     case unknown = 0
-    case lossyCompressed = 1 // JPEG, MP4, MOV, HEVC
+    case lossyCompressed = 1 // JPEG, WebP, MP4, MOV, M4V
     case heic = 2            // HEIC, HEIF, AVIF
     case lossless = 3        // PNG, TIFF, BMP
     case raw = 4             // DNG, ProRAW, CR2, CR3, NEF, ARW, RAF, ORF
@@ -29,7 +29,7 @@ public enum MediaFormatFidelity: Int, Comparable, Sendable, Codable {
         case .raw: return "RAW"
         case .lossless: return "Lossless"
         case .heic: return "HEIC"
-        case .lossyCompressed: return "JPEG"
+        case .lossyCompressed: return "Lossy"
         case .unknown: return "Media"
         }
     }
@@ -39,7 +39,7 @@ public enum MediaFormatFidelity: Int, Comparable, Sendable, Codable {
             if uti.contains("raw") || uti.contains("dng") { return .raw }
             if uti.contains("png") || uti.contains("tiff") || uti.contains("bmp") { return .lossless }
             if uti.contains("heic") || uti.contains("heif") || uti.contains("avif") { return .heic }
-            if uti.contains("jpeg") || uti.contains("jpg") || uti.contains("mpeg") || uti.contains("quicktime") {
+            if uti.contains("jpeg") || uti.contains("jpg") || uti.contains("webp") || uti.contains("mpeg") || uti.contains("quicktime") {
                 return .lossyCompressed
             }
         }
@@ -61,8 +61,8 @@ public enum MediaFormatFidelity: Int, Comparable, Sendable, Codable {
 
 public enum AssetMediaKind: String, Sendable, Codable, Comparable {
     case photo
-    case livePhoto
     case video
+    case livePhoto
 
     private var rank: Int {
         switch self {
@@ -88,35 +88,121 @@ public struct ImageSignature: Hashable, Sendable, Codable {
     public let pHashes: [UInt64]
     public let dHashes: [UInt64]
     public let wHashes: [UInt64]
-    /// Archived VNFeaturePrintObservation data when available.
-    public let visionPrint: Data?
-    /// Video keyframe pHashes when asset is a video clip.
+    /// Up to four dihedral rotations (0, 90, 180, 270 degrees) of L2-normalized Vision feature print vectors.
+    public let visionPrints: [Data]
+    /// Canonical 0-degree video keyframe pHashes.
     public let videoFrameHashes: [UInt64]
+    /// Four dihedral pHashes per sampled video keyframe.
+    public let videoRotationalFrameHashes: [[UInt64]]
     public let isCorrupt: Bool
+    public let isSkippedICloud: Bool
+
+    public var visionPrint: Data? {
+        visionPrints.first
+    }
 
     public init(
         pHashes: [UInt64],
         dHashes: [UInt64],
         wHashes: [UInt64],
-        visionPrint: Data?,
+        visionPrint: Data? = nil,
+        visionPrints: [Data]? = nil,
         videoFrameHashes: [UInt64] = [],
-        isCorrupt: Bool
+        videoRotationalFrameHashes: [[UInt64]] = [],
+        isCorrupt: Bool,
+        isSkippedICloud: Bool = false
     ) {
         self.pHashes = pHashes
         self.dHashes = dHashes
         self.wHashes = wHashes
-        self.visionPrint = visionPrint
+        if let visionPrints {
+            self.visionPrints = visionPrints
+        } else if let visionPrint {
+            self.visionPrints = [visionPrint]
+        } else {
+            self.visionPrints = []
+        }
         self.videoFrameHashes = videoFrameHashes
+        if !videoRotationalFrameHashes.isEmpty {
+            self.videoRotationalFrameHashes = videoRotationalFrameHashes
+        } else if !videoFrameHashes.isEmpty {
+            self.videoRotationalFrameHashes = videoFrameHashes.map { [$0] }
+        } else {
+            self.videoRotationalFrameHashes = []
+        }
         self.isCorrupt = isCorrupt
+        self.isSkippedICloud = isSkippedICloud
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pHashes
+        case dHashes
+        case wHashes
+        case visionPrint
+        case visionPrints
+        case videoFrameHashes
+        case videoRotationalFrameHashes
+        case isCorrupt
+        case isSkippedICloud
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let p = try c.decodeIfPresent([UInt64].self, forKey: .pHashes) ?? []
+        let d = try c.decodeIfPresent([UInt64].self, forKey: .dHashes) ?? []
+        let w = try c.decodeIfPresent([UInt64].self, forKey: .wHashes) ?? []
+        let vList = try c.decodeIfPresent([Data].self, forKey: .visionPrints)
+        let vSingle = try c.decodeIfPresent(Data.self, forKey: .visionPrint)
+        let vf = try c.decodeIfPresent([UInt64].self, forKey: .videoFrameHashes) ?? []
+        let vrf = try c.decodeIfPresent([[UInt64]].self, forKey: .videoRotationalFrameHashes) ?? []
+        let corrupt = try c.decodeIfPresent(Bool.self, forKey: .isCorrupt) ?? false
+        let skipped = try c.decodeIfPresent(Bool.self, forKey: .isSkippedICloud) ?? false
+        self.init(
+            pHashes: p,
+            dHashes: d,
+            wHashes: w,
+            visionPrint: vSingle,
+            visionPrints: vList,
+            videoFrameHashes: vf,
+            videoRotationalFrameHashes: vrf,
+            isCorrupt: corrupt,
+            isSkippedICloud: skipped
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pHashes, forKey: .pHashes)
+        try c.encode(dHashes, forKey: .dHashes)
+        try c.encode(wHashes, forKey: .wHashes)
+        try c.encode(visionPrints, forKey: .visionPrints)
+        try c.encodeIfPresent(visionPrints.first, forKey: .visionPrint)
+        try c.encode(videoFrameHashes, forKey: .videoFrameHashes)
+        try c.encode(videoRotationalFrameHashes, forKey: .videoRotationalFrameHashes)
+        try c.encode(isCorrupt, forKey: .isCorrupt)
+        try c.encode(isSkippedICloud, forKey: .isSkippedICloud)
     }
 
     public static let corrupt = ImageSignature(
         pHashes: [],
         dHashes: [],
         wHashes: [],
-        visionPrint: nil,
+        visionPrints: [],
         videoFrameHashes: [],
-        isCorrupt: true
+        videoRotationalFrameHashes: [],
+        isCorrupt: true,
+        isSkippedICloud: false
+    )
+
+    public static let skippedICloud = ImageSignature(
+        pHashes: [],
+        dHashes: [],
+        wHashes: [],
+        visionPrints: [],
+        videoFrameHashes: [],
+        videoRotationalFrameHashes: [],
+        isCorrupt: false,
+        isSkippedICloud: true
     )
 }
 
@@ -175,6 +261,40 @@ public struct CandidateAsset: Identifiable, Hashable, Sendable, Codable {
         Int64(pixelWidth) * Int64(pixelHeight)
     }
 
+    public var formatLabel: String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw":
+            return "RAW"
+        case "png":
+            return "PNG"
+        case "tif", "tiff":
+            return "TIFF"
+        case "bmp":
+            return "BMP"
+        case "heic", "heif":
+            return "HEIC"
+        case "avif":
+            return "AVIF"
+        case "webp":
+            return "WebP"
+        case "jpg", "jpeg", "jpe":
+            return "JPEG"
+        case "mov":
+            return "MOV"
+        case "mp4":
+            return "MP4"
+        case "m4v":
+            return "M4V"
+        default:
+            if formatFidelity == .raw { return "RAW" }
+            if formatFidelity == .heic { return "HEIC" }
+            if formatFidelity == .lossless { return "PNG" }
+            if mediaKind == .video { return "Video" }
+            return formatFidelity == .lossyCompressed ? "JPEG" : formatFidelity.label
+        }
+    }
+
     public var megapixelsText: String {
         let mp = Double(pixelCount) / 1_000_000.0
         if mp >= 10 {
@@ -210,19 +330,32 @@ public struct DuplicateGroup: Identifiable, Hashable, Sendable {
         self.stageIDs = stageIDs
     }
 
-    public func stageableAssets(overrideKeeperID: String? = nil, protectFavorites: Bool = true) -> [CandidateAsset] {
+    public func stageableAssets(
+        overrideKeeperID: String? = nil,
+        excludedAssetIDs: Set<String> = [],
+        protectFavorites: Bool = true
+    ) -> [CandidateAsset] {
         let activeKeeper = overrideKeeperID ?? keeperID
         return assets.filter { asset in
             guard asset.id != activeKeeper else { return false }
+            if excludedAssetIDs.contains(asset.id) { return false }
             if asset.inProtectedAlbum { return false }
             if protectFavorites && asset.isFavorite { return false }
             return true
         }
     }
 
-    public func reclaimableBytes(overrideKeeperID: String? = nil, protectFavorites: Bool = true) -> Int64 {
-        stageableAssets(overrideKeeperID: overrideKeeperID, protectFavorites: protectFavorites)
-            .reduce(0) { $0 + max(0, $1.byteSize) }
+    public func reclaimableBytes(
+        overrideKeeperID: String? = nil,
+        excludedAssetIDs: Set<String> = [],
+        protectFavorites: Bool = true
+    ) -> Int64 {
+        stageableAssets(
+            overrideKeeperID: overrideKeeperID,
+            excludedAssetIDs: excludedAssetIDs,
+            protectFavorites: protectFavorites
+        )
+        .reduce(0) { $0 + max(0, $1.byteSize) }
     }
 }
 
@@ -260,12 +393,20 @@ public struct ScanSession: Sendable {
     public let groups: [DuplicateGroup]
     public let scannedCount: Int
     public let cacheHitCount: Int
+    public let skippedICloudCount: Int
 
-    public init(records: [ScannedItemRecord], groups: [DuplicateGroup], scannedCount: Int, cacheHitCount: Int) {
+    public init(
+        records: [ScannedItemRecord],
+        groups: [DuplicateGroup],
+        scannedCount: Int,
+        cacheHitCount: Int,
+        skippedICloudCount: Int = 0
+    ) {
         self.records = records
         self.groups = groups
         self.scannedCount = scannedCount
         self.cacheHitCount = cacheHitCount
+        self.skippedICloudCount = skippedICloudCount
     }
 }
 
@@ -292,16 +433,15 @@ public struct KeepPolicy: Sendable, Codable, Equatable {
             let rhsLocked = rhs.inProtectedAlbum || (protectFavorites && rhs.isFavorite)
             if lhsLocked != rhsLocked { return lhsLocked }
 
-            // 3. Resolution (pixel dimensions) first so higher-res beats thumbnails,
-            //    then format fidelity (RAW > Lossless > HEIC > JPEG) & Live Photo pairing at matching resolution.
-            if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
+            // 3. Format fidelity (RAW > Lossless > HEIC > Lossy) and Live Photo pairing.
             if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
             if lhs.mediaKind != rhs.mediaKind { return lhs.mediaKind > rhs.mediaKind }
 
-            // 4. Bitrate / file byte size.
+            // 4. Resolution (pixel dimensions) and bitrate / file byte size.
+            if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
             if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
 
-            // 5. Metadata completeness (GPS) & capture timestamp.
+            // 5. Metadata completeness (GPS) and capture timestamp.
             if lhs.hasLocation != rhs.hasLocation { return lhs.hasLocation }
             if let lDate = lhs.creationDate, let rDate = rhs.creationDate, lDate != rDate {
                 return timePreference == .oldest ? (lDate < rDate) : (lDate > rDate)

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import DedupeEngine
 import Foundation
 import ImageIO
@@ -12,12 +13,33 @@ public enum ScanSourceMode: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum GroupSortOrder: String, CaseIterable, Identifiable {
+    case reclaimableBytes = "Reclaimable Size"
+    case similarity = "Highest Similarity"
+    case itemCount = "Most Items"
+    case newestDate = "Newest Capture"
+
+    public var id: String { rawValue }
+}
+
 @MainActor
 @Observable
 final class ScanViewModel {
+    private enum PrefKey {
+        static let sourceMode = "pd.sourceMode"
+        static let algorithm = "pd.algorithm"
+        static let similarity = "pd.similarity"
+        static let matchRotations = "pd.matchRotations"
+        static let protectFavorites = "pd.protectFavorites"
+        static let allowICloudDownloads = "pd.allowICloudDownloads"
+        static let timePreference = "pd.timePreference"
+        static let sortOrder = "pd.sortOrder"
+    }
+
     // MARK: - User Settings
     var sourceMode: ScanSourceMode = .photosLibrary {
         didSet {
+            UserDefaults.standard.set(sourceMode.rawValue, forKey: PrefKey.sourceMode)
             if oldValue != sourceMode {
                 resetResults()
             }
@@ -25,20 +47,45 @@ final class ScanViewModel {
     }
     var selectedFolderURL: URL?
     var algorithm: PerceptualAlgorithm = .pHash {
-        didSet { reclusterIfAvailable() }
+        didSet {
+            UserDefaults.standard.set(algorithm.rawValue, forKey: PrefKey.algorithm)
+            handleAlgorithmChange()
+        }
     }
     var similarity: Double = 92 {
-        didSet { reclusterIfAvailable() }
+        didSet {
+            UserDefaults.standard.set(similarity, forKey: PrefKey.similarity)
+            scheduleRecluster(debounced: true)
+        }
     }
     var matchRotations: Bool = true {
-        didSet { reclusterIfAvailable() }
+        didSet {
+            UserDefaults.standard.set(matchRotations, forKey: PrefKey.matchRotations)
+            scheduleRecluster(debounced: false)
+        }
     }
     var protectFavorites: Bool = true {
-        didSet { reclusterIfAvailable() }
+        didSet {
+            UserDefaults.standard.set(protectFavorites, forKey: PrefKey.protectFavorites)
+            scheduleRecluster(debounced: false)
+        }
     }
-    var allowICloudDownloads: Bool = false
+    var allowICloudDownloads: Bool = false {
+        didSet {
+            UserDefaults.standard.set(allowICloudDownloads, forKey: PrefKey.allowICloudDownloads)
+        }
+    }
     var timePreference: TimestampPreference = .oldest {
-        didSet { reclusterIfAvailable() }
+        didSet {
+            UserDefaults.standard.set(timePreference.rawValue, forKey: PrefKey.timePreference)
+            scheduleRecluster(debounced: false)
+        }
+    }
+    var sortOrder: GroupSortOrder = .reclaimableBytes {
+        didSet {
+            UserDefaults.standard.set(sortOrder.rawValue, forKey: PrefKey.sortOrder)
+            groups = sortGroups(groups)
+        }
     }
     var protectedAlbumIDs: Set<String> = [] {
         didSet {
@@ -53,24 +100,92 @@ final class ScanViewModel {
     private(set) var groups: [DuplicateGroup] = []
     private(set) var scannedAssetCount = 0
     private(set) var cacheHitCount = 0
+    private(set) var skippedICloudCount = 0
     private(set) var hasCompletedScan = false
+    private(set) var lastScanAllowedICloud: Bool?
     private(set) var availableAlbums: [UserAlbumInfo] = []
 
-    var selectedGroupID: String?
-    var keeperOverrides: [String: String] = [:]
+    var selectedGroupID: String? {
+        didSet {
+            if let g = groups.first(where: { $0.id == selectedGroupID }) {
+                selectedAnchorAssetID = activeKeeperID(for: g)
+            }
+        }
+    }
+
+    /// Stores asset IDs explicitly elected as keepers by the user, surviving cluster membership adjustments when dragging the threshold slider.
+    private(set) var preferredKeeperAssetIDs: Set<String> = []
+    /// Stores individual candidate asset IDs the user chose to skip ("Keep Both").
+    private(set) var excludedAssetIDs: Set<String> = []
+    /// Stores asset IDs already staged to "Review Duplicates" in the current Apple Photos session.
+    private(set) var stagedAssetIDs: Set<String> = []
+
     var statusBanner: String?
     var errorMessage: String?
     var photosAccessDenied = false
 
+    private var selectedAnchorAssetID: String?
     private var cachedRecords: [ScannedItemRecord] = []
     private var protectedAlbumAssetIDs: Set<String> = []
     private var scanTask: Task<Void, Never>?
+    private var reclusterTask: Task<Void, Never>?
     private let scanner = PhotoLibraryScanner()
     private let stager = PhotoAlbumStager()
-    private var thumbnailCache: [String: NSImage] = [:]
+    private let thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = 256 * 1024 * 1024
+        cache.countLimit = 1200
+        return cache
+    }()
+
+    init() {
+        let defaults = UserDefaults.standard
+        if let rawMode = defaults.string(forKey: PrefKey.sourceMode),
+           let mode = ScanSourceMode(rawValue: rawMode)
+        {
+            self.sourceMode = mode
+        }
+        if let rawAlgo = defaults.string(forKey: PrefKey.algorithm),
+           let algo = PerceptualAlgorithm(rawValue: rawAlgo)
+        {
+            self.algorithm = algo
+        }
+        if defaults.object(forKey: PrefKey.similarity) != nil {
+            let val = defaults.double(forKey: PrefKey.similarity)
+            if (85.0...100.0).contains(val) {
+                self.similarity = val
+            }
+        }
+        if defaults.object(forKey: PrefKey.matchRotations) != nil {
+            self.matchRotations = defaults.bool(forKey: PrefKey.matchRotations)
+        }
+        if defaults.object(forKey: PrefKey.protectFavorites) != nil {
+            self.protectFavorites = defaults.bool(forKey: PrefKey.protectFavorites)
+        }
+        if defaults.object(forKey: PrefKey.allowICloudDownloads) != nil {
+            self.allowICloudDownloads = defaults.bool(forKey: PrefKey.allowICloudDownloads)
+        }
+        if let rawTime = defaults.string(forKey: PrefKey.timePreference),
+           let pref = TimestampPreference(rawValue: rawTime)
+        {
+            self.timePreference = pref
+        }
+        if let rawSort = defaults.string(forKey: PrefKey.sortOrder),
+           let order = GroupSortOrder(rawValue: rawSort)
+        {
+            self.sortOrder = order
+        }
+    }
 
     var currentPolicy: KeepPolicy {
         KeepPolicy(protectFavorites: protectFavorites, timePreference: timePreference)
+    }
+
+    var needsICloudRescanHint: Bool {
+        hasCompletedScan
+            && sourceMode == .photosLibrary
+            && lastScanAllowedICloud != nil
+            && lastScanAllowedICloud != allowICloudDownloads
     }
 
     var selectedGroup: DuplicateGroup? {
@@ -79,18 +194,43 @@ final class ScanViewModel {
     }
 
     func activeKeeperID(for group: DuplicateGroup) -> String {
-        if let override = keeperOverrides[group.id],
-           let asset = group.assets.first(where: { $0.id == override }),
-           !asset.isCorrupt
-        {
-            return override
+        if let preferred = group.assets.first(where: { preferredKeeperAssetIDs.contains($0.id) && !$0.isCorrupt }) {
+            return preferred.id
         }
         return group.keeperID
+    }
+
+    func isExcluded(_ asset: CandidateAsset) -> Bool {
+        excludedAssetIDs.contains(asset.id)
+    }
+
+    func isStaged(_ asset: CandidateAsset) -> Bool {
+        stagedAssetIDs.contains(asset.id)
+    }
+
+    func isGroupFullyStaged(_ group: DuplicateGroup) -> Bool {
+        guard sourceMode == .photosLibrary else { return false }
+        let unstaged = stageableAssets(for: group)
+        let eligibleIgnoringStaged = group.stageableAssets(
+            overrideKeeperID: activeKeeperID(for: group),
+            excludedAssetIDs: excludedAssetIDs,
+            protectFavorites: protectFavorites
+        )
+        return !eligibleIgnoringStaged.isEmpty && unstaged.isEmpty
     }
 
     func stageableAssets(for group: DuplicateGroup) -> [CandidateAsset] {
         group.stageableAssets(
             overrideKeeperID: activeKeeperID(for: group),
+            excludedAssetIDs: excludedAssetIDs.union(stagedAssetIDs),
+            protectFavorites: protectFavorites
+        )
+    }
+
+    func reclaimableBytes(for group: DuplicateGroup) -> Int64 {
+        group.reclaimableBytes(
+            overrideKeeperID: activeKeeperID(for: group),
+            excludedAssetIDs: excludedAssetIDs.union(stagedAssetIDs),
             protectFavorites: protectFavorites
         )
     }
@@ -100,12 +240,30 @@ final class ScanViewModel {
     }
 
     var totalReclaimableBytes: Int64 {
-        groups.reduce(0) { $0 + $1.reclaimableBytes(overrideKeeperID: activeKeeperID(for: $1), protectFavorites: protectFavorites) }
+        groups.reduce(0) { $0 + reclaimableBytes(for: $1) }
     }
 
     func setKeeper(_ asset: CandidateAsset, in group: DuplicateGroup) {
         guard !asset.isCorrupt else { return }
-        keeperOverrides[group.id] = asset.id
+        for member in group.assets {
+            preferredKeeperAssetIDs.remove(member.id)
+        }
+        preferredKeeperAssetIDs.insert(asset.id)
+        excludedAssetIDs.remove(asset.id)
+        selectedAnchorAssetID = asset.id
+    }
+
+    func toggleExclusion(for asset: CandidateAsset) {
+        if excludedAssetIDs.contains(asset.id) {
+            excludedAssetIDs.remove(asset.id)
+        } else {
+            excludedAssetIDs.insert(asset.id)
+        }
+    }
+
+    func revealInFinder(_ asset: CandidateAsset) {
+        guard let url = asset.localFileURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     func chooseFolder() {
@@ -135,10 +293,12 @@ final class ScanViewModel {
             guard selectedFolderURL != nil else { return }
         }
 
+        reclusterTask?.cancel()
         isScanning = true
         errorMessage = nil
         statusBanner = nil
         photosAccessDenied = false
+        stagedAssetIDs.removeAll()
         progress = ScanProgress(phase: "Preparing scan…", completed: 0, total: 0)
 
         let mode = sourceMode
@@ -176,6 +336,7 @@ final class ScanViewModel {
                     let lockedIDs = await stagerRef.assetIDs(inAlbumsWithIDs: albumIDs)
                     self?.availableAlbums = albums
                     self?.protectedAlbumAssetIDs = lockedIDs
+                    self?.lastScanAllowedICloud = allowNet
                 case .localFolder:
                     guard let folderURL else {
                         self?.isScanning = false
@@ -190,6 +351,7 @@ final class ScanViewModel {
                         onProgress: progressHandler
                     )
                     self?.protectedAlbumAssetIDs = []
+                    self?.lastScanAllowedICloud = nil
                 }
 
                 guard let self, !Task.isCancelled else {
@@ -199,11 +361,13 @@ final class ScanViewModel {
                 }
 
                 self.cachedRecords = session.records
-                self.groups = session.groups
+                let ordered = self.sortGroups(session.groups)
+                self.groups = ordered
                 self.scannedAssetCount = session.scannedCount
                 self.cacheHitCount = session.cacheHitCount
+                self.skippedICloudCount = session.skippedICloudCount
                 self.hasCompletedScan = true
-                self.selectedGroupID = session.groups.first?.id
+                self.selectedGroupID = ordered.first?.id
                 self.isScanning = false
                 self.progress = nil
             } catch is CancellationError {
@@ -225,6 +389,8 @@ final class ScanViewModel {
     func cancelScan() {
         scanTask?.cancel()
         scanTask = nil
+        reclusterTask?.cancel()
+        reclusterTask = nil
         isScanning = false
         progress = nil
     }
@@ -252,10 +418,11 @@ final class ScanViewModel {
             do {
                 let ids = assets.map(\.id)
                 let added = try await stager.stageCandidates(assetIdentifiers: ids)
+                stagedAssetIDs.formUnion(ids)
                 if added > 0 {
                     statusBanner = "Staged \(added) duplicate \(added == 1 ? "item" : "items") into \"\(PhotoAlbumStager.defaultAlbumTitle)\" in Apple Photos."
                 } else {
-                    statusBanner = "All selected candidates are already in \"\(PhotoAlbumStager.defaultAlbumTitle)\"."
+                    statusBanner = "Selected items are already in \"\(PhotoAlbumStager.defaultAlbumTitle)\"."
                 }
             } catch {
                 errorMessage = error.localizedDescription
@@ -265,9 +432,17 @@ final class ScanViewModel {
             let didAccess = folderURL.startAccessingSecurityScopedResource()
             defer { if didAccess { folderURL.stopAccessingSecurityScopedResource() } }
 
+            let rootRealPath = folderURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let rootPrefix = rootRealPath.hasSuffix("/") ? rootRealPath : (rootRealPath + "/")
+
             var trashedIDs = Set<String>()
             for asset in assets {
                 guard let url = asset.localFileURL else { continue }
+                let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                guard vals?.isSymbolicLink != true, vals?.isRegularFile == true else { continue }
+                let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+                guard resolved.hasPrefix(rootPrefix) else { continue }
+
                 do {
                     try FileManager.default.trashItem(at: url, resultingItemURL: nil)
                     trashedIDs.insert(asset.id)
@@ -277,7 +452,9 @@ final class ScanViewModel {
             }
             if !trashedIDs.isEmpty {
                 cachedRecords.removeAll { trashedIDs.contains($0.asset.id) }
-                reclusterIfAvailable()
+                preferredKeeperAssetIDs.subtract(trashedIDs)
+                excludedAssetIDs.subtract(trashedIDs)
+                scheduleRecluster(debounced: false)
                 statusBanner = "Moved \(trashedIDs.count) duplicate \(trashedIDs.count == 1 ? "file" : "files") to Trash."
             }
         }
@@ -297,8 +474,8 @@ final class ScanViewModel {
     // MARK: - Thumbnail Loading
 
     func thumbnail(for asset: CandidateAsset, targetPixelSize: Int = 360) async -> NSImage? {
-        let cacheKey = "\(asset.id):\(targetPixelSize)"
-        if let cached = thumbnailCache[cacheKey] {
+        let cacheKey = "\(asset.id):\(targetPixelSize)" as NSString
+        if let cached = thumbnailCache.object(forKey: cacheKey) {
             return cached
         }
 
@@ -310,7 +487,8 @@ final class ScanViewModel {
         }
 
         if let loaded {
-            thumbnailCache[cacheKey] = loaded
+            let cost = max(1024, Int(loaded.size.width * loaded.size.height * 4))
+            thumbnailCache.setObject(loaded, forKey: cacheKey, cost: cost)
         }
         return loaded
     }
@@ -328,7 +506,12 @@ final class ScanViewModel {
                 let gen = AVAssetImageGenerator(asset: av)
                 gen.appliesPreferredTrackTransform = true
                 gen.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-                if let (cg, _) = try? await gen.image(at: .zero) {
+                let durCM = (try? await av.load(.duration)) ?? .zero
+                let durSec = max(0, CMTimeGetSeconds(durCM))
+                let sampleTime = durSec.isFinite && durSec > 0.1
+                    ? CMTime(seconds: min(0.5, durSec * 0.15), preferredTimescale: 600)
+                    : .zero
+                if let (cg, _) = try? await gen.image(at: sampleTime) {
                     return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                 }
                 return nil
@@ -370,39 +553,171 @@ final class ScanViewModel {
         }
     }
 
-    // MARK: - Re-clustering
+    // MARK: - Off-Main-Actor Re-clustering & On-Demand Vision Backfill
 
     private func resetResults() {
+        reclusterTask?.cancel()
         cachedRecords = []
         groups = []
-        keeperOverrides = [:]
+        preferredKeeperAssetIDs = []
+        excludedAssetIDs = []
+        stagedAssetIDs = []
         selectedGroupID = nil
+        selectedAnchorAssetID = nil
+        skippedICloudCount = 0
+        lastScanAllowedICloud = nil
         hasCompletedScan = false
         statusBanner = nil
         errorMessage = nil
+        thumbnailCache.removeAllObjects()
+    }
+
+    private func handleAlgorithmChange() {
+        guard !cachedRecords.isEmpty, !isScanning else { return }
+        if algorithm == .visionFeaturePrint {
+            let needsBackfill = cachedRecords.contains { rec in
+                rec.asset.mediaKind != .video
+                    && !rec.signature.isCorrupt
+                    && !rec.signature.isSkippedICloud
+                    && rec.signature.visionPrints.isEmpty
+            }
+            if needsBackfill {
+                runVisionBackfill()
+                return
+            }
+        }
+        scheduleRecluster(debounced: false)
+    }
+
+    private func runVisionBackfill() {
+        reclusterTask?.cancel()
+        isScanning = true
+        errorMessage = nil
+        let recordsSnapshot = cachedRecords
+        let folderURL = sourceMode == .localFolder ? selectedFolderURL : nil
+        let allowNet = allowICloudDownloads
+        let scannerRef = scanner
+
+        let progressHandler: @Sendable (ScanProgress) -> Void = { [weak self] prog in
+            Task { @MainActor in
+                self?.progress = prog
+            }
+        }
+
+        scanTask = Task { [weak self] in
+            do {
+                let enriched = try await scannerRef.backfillVisionSignatures(
+                    for: recordsSnapshot,
+                    folderURL: folderURL,
+                    allowICloudDownloads: allowNet,
+                    onProgress: progressHandler
+                )
+                guard let self, !Task.isCancelled else {
+                    self?.isScanning = false
+                    self?.progress = nil
+                    return
+                }
+                self.cachedRecords = enriched
+                self.isScanning = false
+                self.progress = nil
+                self.scheduleRecluster(debounced: false)
+            } catch is CancellationError {
+                self?.isScanning = false
+                self?.progress = nil
+            } catch {
+                self?.isScanning = false
+                self?.progress = nil
+                self?.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func refreshProtectedAlbumsAndRecluster() async {
         guard sourceMode == .photosLibrary else { return }
         protectedAlbumAssetIDs = await stager.assetIDs(inAlbumsWithIDs: protectedAlbumIDs)
-        reclusterIfAvailable()
+        scheduleRecluster(debounced: false)
     }
 
-    private func reclusterIfAvailable() {
-        guard !cachedRecords.isEmpty else { return }
-        let updated = PhotoLibraryScanner.recluster(
-            records: cachedRecords,
-            algorithm: algorithm,
-            minSimilarityPercent: Int(similarity.rounded()),
-            matchRotations: matchRotations,
-            policy: currentPolicy,
-            protectedAlbumAssetIDs: protectedAlbumAssetIDs
-        )
-        groups = updated
-        if let selected = selectedGroupID, updated.contains(where: { $0.id == selected }) {
-            // Preserve selection
-        } else {
-            selectedGroupID = updated.first?.id
+    private func scheduleRecluster(debounced: Bool) {
+        guard !cachedRecords.isEmpty else {
+            groups = []
+            selectedGroupID = nil
+            return
+        }
+
+        reclusterTask?.cancel()
+        let recordsSnapshot = cachedRecords
+        let algo = algorithm
+        let minSim = Int(similarity.rounded())
+        let rot = matchRotations
+        let policy = currentPolicy
+        let lockedIDs = protectedAlbumAssetIDs
+
+        reclusterTask = Task { [weak self] in
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+            guard !Task.isCancelled else { return }
+
+            let computed = await Task.detached(priority: .userInitiated) {
+                PhotoLibraryScanner.recluster(
+                    records: recordsSnapshot,
+                    algorithm: algo,
+                    minSimilarityPercent: minSim,
+                    matchRotations: rot,
+                    policy: policy,
+                    protectedAlbumAssetIDs: lockedIDs
+                )
+            }.value
+
+            guard let self, !Task.isCancelled else { return }
+            let sorted = self.sortGroups(computed)
+            let previousID = self.selectedGroupID
+            let anchorAsset = self.selectedAnchorAssetID
+
+            self.groups = sorted
+            if let previousID, sorted.contains(where: { $0.id == previousID }) {
+                self.selectedGroupID = previousID
+            } else if let anchorAsset,
+                      let matching = sorted.first(where: { grp in grp.assets.contains(where: { $0.id == anchorAsset }) })
+            {
+                self.selectedGroupID = matching.id
+            } else {
+                self.selectedGroupID = sorted.first?.id
+            }
+        }
+    }
+
+    private func sortGroups(_ input: [DuplicateGroup]) -> [DuplicateGroup] {
+        switch sortOrder {
+        case .reclaimableBytes:
+            return input.sorted { lhs, rhs in
+                let lb = reclaimableBytes(for: lhs)
+                let rb = reclaimableBytes(for: rhs)
+                if lb != rb { return lb > rb }
+                return lhs.id < rhs.id
+            }
+        case .similarity:
+            return input.sorted { lhs, rhs in
+                if lhs.similarityPercent != rhs.similarityPercent {
+                    return lhs.similarityPercent > rhs.similarityPercent
+                }
+                return reclaimableBytes(for: lhs) > reclaimableBytes(for: rhs)
+            }
+        case .itemCount:
+            return input.sorted { lhs, rhs in
+                if lhs.assets.count != rhs.assets.count {
+                    return lhs.assets.count > rhs.assets.count
+                }
+                return reclaimableBytes(for: lhs) > reclaimableBytes(for: rhs)
+            }
+        case .newestDate:
+            return input.sorted { lhs, rhs in
+                let ld = lhs.assets.compactMap(\.creationDate).max() ?? .distantPast
+                let rd = rhs.assets.compactMap(\.creationDate).max() ?? .distantPast
+                if ld != rd { return ld > rd }
+                return lhs.id < rhs.id
+            }
         }
     }
 }

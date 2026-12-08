@@ -99,6 +99,31 @@ public enum PerceptualHasher {
         return transposed
     }()
 
+    /// Reads EXIF-normalized pixel dimensions from image headers without decoding pixel payloads.
+    public static func readImageDimensions(at url: URL) -> (width: Int, height: Int) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) >= 1
+        else {
+            return (0, 0)
+        }
+        return extractOrientedDimensions(from: source)
+    }
+
+    private static func extractOrientedDimensions(from source: CGImageSource) -> (width: Int, height: Int) {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (0, 0)
+        }
+        let rawW = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let rawH = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let topOrientation = props[kCGImagePropertyOrientation] as? Int
+        let tiffOrientation = (props[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation] as? Int
+        let orientation = topOrientation ?? tiffOrientation ?? 1
+        if (5...8).contains(orientation) {
+            return (rawH, rawW)
+        }
+        return (rawW, rawH)
+    }
+
     /// Bounded EXIF-normalized decode via ImageIO (max 512 px) + corrupt guard + perceptual hashes.
     public static func analyzeImageData(_ data: Data, computeVisionPrint: Bool = false) -> ImageSignature {
         guard data.count >= 16,
@@ -133,12 +158,9 @@ public enum PerceptualHasher {
             return (.corrupt, 0, 0)
         }
 
-        var width = 0
-        var height = 0
-        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
-            width = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
-            height = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        }
+        let dims = extractOrientedDimensions(from: source)
+        var width = dims.width
+        var height = dims.height
 
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -162,6 +184,29 @@ public enum PerceptualHasher {
         return (sig, width, height)
     }
 
+    public static func extractVisionPrints(for url: URL) -> [Data] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetCount(source) >= 1
+        else {
+            return []
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return []
+        }
+        return extractVisionFeaturePrints(cgImage)
+    }
+
+    public static func extractVisionPrints(for cgImage: CGImage) -> [Data] {
+        extractVisionFeaturePrints(cgImage)
+    }
+
     public static func analyzeCGImage(_ cgImage: CGImage, computeVisionPrint: Bool = false) -> ImageSignature {
         guard let baseGrid = rasterizeGrayscale32x32(cgImage) else {
             return .corrupt
@@ -172,16 +217,13 @@ public enum PerceptualHasher {
         let dHashes = grids.map { computeDHash64(grid32: $0) }
         let wHashes = grids.map { computeWHash64(grid32: $0) }
 
-        var visionData: Data? = nil
-        if computeVisionPrint {
-            visionData = extractVisionFeaturePrint(cgImage)
-        }
+        let visionPrints = computeVisionPrint ? extractVisionFeaturePrints(cgImage) : []
 
         return ImageSignature(
             pHashes: pHashes,
             dHashes: dHashes,
             wHashes: wHashes,
-            visionPrint: visionData,
+            visionPrints: visionPrints,
             isCorrupt: false
         )
     }
@@ -192,16 +234,35 @@ public enum PerceptualHasher {
         algorithm: PerceptualAlgorithm,
         matchRotations: Bool
     ) -> Int {
-        if !lhs.videoFrameHashes.isEmpty && !rhs.videoFrameHashes.isEmpty {
-            return videoFrameSimilarity(lhs.videoFrameHashes, rhs.videoFrameHashes)
+        if !lhs.videoRotationalFrameHashes.isEmpty && !rhs.videoRotationalFrameHashes.isEmpty {
+            return videoFrameSimilarity(
+                lhs.videoRotationalFrameHashes,
+                rhs.videoRotationalFrameHashes,
+                matchRotations: matchRotations
+            )
         }
 
-        if algorithm == .visionFeaturePrint,
-           let lData = lhs.visionPrint,
-           let rData = rhs.visionPrint,
-           let sim = visionSimilarityPercent(lData, rData)
-        {
-            return sim
+        if algorithm == .visionFeaturePrint {
+            guard !lhs.visionPrints.isEmpty, !rhs.visionPrints.isEmpty else {
+                return 0
+            }
+            let l0 = lhs.visionPrints[0]
+            let r0 = rhs.visionPrints[0]
+            if !matchRotations {
+                return visionSimilarityPercent(l0, r0) ?? 0
+            }
+            var best = 0
+            for rVec in rhs.visionPrints {
+                if let sim = visionSimilarityPercent(l0, rVec), sim > best {
+                    best = sim
+                }
+            }
+            for lVec in lhs.visionPrints {
+                if let sim = visionSimilarityPercent(r0, lVec), sim > best {
+                    best = sim
+                }
+            }
+            return best
         }
 
         let lHashes: [UInt64]
@@ -218,11 +279,19 @@ public enum PerceptualHasher {
             rHashes = rhs.wHashes
         }
 
-        guard let l0 = lHashes.first, !rHashes.isEmpty else { return 0 }
-        let candidates = matchRotations ? rHashes : [rHashes[0]]
+        guard let l0 = lHashes.first, let r0 = rHashes.first else { return 0 }
+        if !matchRotations {
+            let d = (l0 ^ r0).nonzeroBitCount
+            return Int(((64.0 - Double(d)) / 64.0 * 100.0).rounded())
+        }
+
         var bestDist = 64
-        for rh in candidates {
+        for rh in rHashes {
             let d = (l0 ^ rh).nonzeroBitCount
+            if d < bestDist { bestDist = d }
+        }
+        for lh in lHashes {
+            let d = (r0 ^ lh).nonzeroBitCount
             if d < bestDist { bestDist = d }
         }
         return Int(((64.0 - Double(bestDist)) / 64.0 * 100.0).rounded())
@@ -270,7 +339,7 @@ public enum PerceptualHasher {
         return [g0, g90, g180, g270]
     }
 
-    /// 64-bit 2D Type-II DCT perceptual hash via Accelerate vDSP matrix multiplication: C = B * G * B^T.
+    /// 64-bit 2D Type-II DCT perceptual hash over 64 pure AC coefficients (excluding DC [0,0]).
     internal static func computePHash64(grid32: [Float]) -> UInt64 {
         let n = gridSize
         var temp = [Float](repeating: 0, count: n * n)
@@ -283,45 +352,51 @@ public enum PerceptualHasher {
         ac.reserveCapacity(64)
         for u in 0..<8 {
             for v in 0..<8 {
+                if u == 0 && v == 0 { continue }
                 ac.append(dct[u * n + v])
             }
         }
+        // Include (0, 8) as the 64th pure AC coefficient so DC [0,0] never enters the 64-bit digest.
+        ac.append(dct[8])
 
-        // Exclude DC [0,0] when computing median so uniform brightness shifts do not flip bits.
-        var sortedAC = Array(ac.dropFirst())
+        var sortedAC = ac
         sortedAC.sort()
-        let median = sortedAC[sortedAC.count / 2]
+        let median = 0.5 * (sortedAC[31] + sortedAC[32])
 
         var bits: UInt64 = 0
-        for i in 0..<64 {
-            if i == 0 {
-                if ac[0] > median { bits |= 1 }
-            } else if ac[i] > median {
-                bits |= (UInt64(1) << UInt64(i))
-            }
+        for i in 0..<64 where ac[i] > median {
+            bits |= (UInt64(1) << UInt64(i))
         }
         return bits
     }
 
-    /// 64-bit horizontal gradient hash downsampled onto 9x8 cells from the normalized 32x32 grid.
+    /// 64-bit horizontal gradient hash downsampled onto 9x8 cells using uniform fractional box integration.
     internal static func computeDHash64(grid32: [Float]) -> UInt64 {
         let n = gridSize
+        let nFloat = Float(n)
         var grid9x8 = [Float](repeating: 0, count: 9 * 8)
+
         for ry in 0..<8 {
-            let y0 = (ry * n) / 8
-            let y1 = max(y0 + 1, ((ry + 1) * n) / 8)
+            let y0 = ry * 4
+            let y1 = y0 + 4
             for rx in 0..<9 {
-                let x0 = (rx * n) / 9
-                let x1 = max(x0 + 1, ((rx + 1) * n) / 9)
-                var sum: Float = 0
-                var count: Float = 0
+                let fx0 = Float(rx) * nFloat / 9.0
+                let fx1 = Float(rx + 1) * nFloat / 9.0
+                let ix0 = Int(floor(fx0))
+                let ix1 = min(n, Int(ceil(fx1)))
+
+                var weightedSum: Float = 0
+                var totalWeight: Float = 0
                 for y in y0..<y1 {
-                    for x in x0..<x1 {
-                        sum += grid32[y * n + x]
-                        count += 1
+                    for x in ix0..<ix1 {
+                        let overlap = max(0, min(fx1, Float(x + 1)) - max(fx0, Float(x)))
+                        if overlap > 0 {
+                            weightedSum += grid32[y * n + x] * overlap
+                            totalWeight += overlap
+                        }
                     }
                 }
-                grid9x8[ry * 9 + rx] = sum / max(1, count)
+                grid9x8[ry * 9 + rx] = weightedSum / max(1e-6, totalWeight)
             }
         }
 
@@ -329,7 +404,7 @@ public enum PerceptualHasher {
         var bitIndex: UInt64 = 0
         for ry in 0..<8 {
             for rx in 0..<8 {
-                if grid9x8[ry * 9 + rx] > grid9x8[ry * 9 + rx + 1] {
+                if (grid9x8[ry * 9 + rx] - grid9x8[ry * 9 + rx + 1]) > 0.25 {
                     bits |= (UInt64(1) << bitIndex)
                 }
                 bitIndex += 1
@@ -371,9 +446,24 @@ public enum PerceptualHasher {
         return bits
     }
 
-    private static func extractVisionFeaturePrint(_ cgImage: CGImage) -> Data? {
+    private static func extractVisionFeaturePrints(_ cgImage: CGImage) -> [Data] {
+        let orientations: [CGImagePropertyOrientation] = [.up, .right, .down, .left]
+        var prints: [Data] = []
+        prints.reserveCapacity(4)
+        for orientation in orientations {
+            if let data = extractSingleVisionFeaturePrint(cgImage, orientation: orientation) {
+                prints.append(data)
+            }
+        }
+        return prints
+    }
+
+    private static func extractSingleVisionFeaturePrint(
+        _ cgImage: CGImage,
+        orientation: CGImagePropertyOrientation
+    ) -> Data? {
         let request = VNGenerateImageFeaturePrintRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
             try handler.perform([request])
             guard let obs = request.results?.first, obs.elementCount > 0 else { return nil }
@@ -395,7 +485,6 @@ public enum PerceptualHasher {
             } else {
                 return nil
             }
-            // L2-normalize once so similarity is a single fast vDSP dot product in [0, 1].
             var sumSq: Float = 0
             vDSP_svesq(floats, 1, &sumSq, vDSP_Length(floats.count))
             let norm = sqrt(sumSq)
@@ -426,15 +515,45 @@ public enum PerceptualHasher {
         return Int((clamped * 100.0).rounded())
     }
 
-    private static func videoFrameSimilarity(_ lhs: [UInt64], _ rhs: [UInt64]) -> Int {
-        let count = min(lhs.count, rhs.count)
+    private static func videoFrameSimilarity(
+        _ lhsFrames: [[UInt64]],
+        _ rhsFrames: [[UInt64]],
+        matchRotations: Bool
+    ) -> Int {
+        let count = min(lhsFrames.count, rhsFrames.count)
         guard count > 0 else { return 0 }
-        var totalBits = 0
-        for i in 0..<count {
-            totalBits += (lhs[i] ^ rhs[i]).nonzeroBitCount
-        }
         let maxBits = count * 64
-        return Int(((Double(maxBits - totalBits) / Double(maxBits)) * 100.0).rounded())
+
+        func bestBitDistance(canonical: [[UInt64]], rotated: [[UInt64]]) -> Int {
+            let maxRot = matchRotations ? 4 : 1
+            var bestTotalBits = maxBits
+            for rot in 0..<maxRot {
+                var totalBits = 0
+                var valid = true
+                for i in 0..<count {
+                    guard let c0 = canonical[i].first else {
+                        valid = false
+                        break
+                    }
+                    let rList = rotated[i]
+                    let rVal = rot < rList.count ? rList[rot] : (rList.first ?? c0)
+                    if rot >= rList.count && rot > 0 {
+                        valid = false
+                        break
+                    }
+                    totalBits += (c0 ^ rVal).nonzeroBitCount
+                }
+                if valid && totalBits < bestTotalBits {
+                    bestTotalBits = totalBits
+                }
+            }
+            return bestTotalBits
+        }
+
+        let d1 = bestBitDistance(canonical: lhsFrames, rotated: rhsFrames)
+        let d2 = matchRotations ? bestBitDistance(canonical: rhsFrames, rotated: lhsFrames) : d1
+        let bestBits = min(d1, d2)
+        return Int(((Double(maxBits - bestBits) / Double(maxBits)) * 100.0).rounded())
     }
 }
 
@@ -469,6 +588,7 @@ public enum VideoKeyframeHasher {
             generator.maximumSize = CGSize(width: 512, height: 512)
 
             var frameHashes = [UInt64]()
+            var rotationalFrameHashes = [[UInt64]]()
             var primarySig: ImageSignature?
 
             for frac in sampleFractions {
@@ -477,6 +597,7 @@ public enum VideoKeyframeHasher {
                     let sig = PerceptualHasher.analyzeCGImage(cgImage, computeVisionPrint: false)
                     if !sig.isCorrupt, let h = sig.pHashes.first {
                         frameHashes.append(h)
+                        rotationalFrameHashes.append(sig.pHashes)
                         if primarySig == nil { primarySig = sig }
                     }
                 }
@@ -490,8 +611,9 @@ public enum VideoKeyframeHasher {
                 pHashes: base.pHashes,
                 dHashes: base.dHashes,
                 wHashes: base.wHashes,
-                visionPrint: nil,
+                visionPrints: [],
                 videoFrameHashes: frameHashes,
+                videoRotationalFrameHashes: rotationalFrameHashes,
                 isCorrupt: false
             )
             return (combined, seconds, width, height)

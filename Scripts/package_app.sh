@@ -5,7 +5,8 @@ CONF=${1:-release}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-APP_NAME=${APP_NAME:-ApplePhotosDedupe}
+APP_NAME=${APP_NAME:-PhotosDedupe}
+EXECUTABLE_SOURCE_NAME=${EXECUTABLE_SOURCE_NAME:-ApplePhotosDedupe}
 BUNDLE_ID=${BUNDLE_ID:-com.cwmoriarty.apple-photos-dedupe}
 MACOS_MIN_VERSION=${MACOS_MIN_VERSION:-15.0}
 MENU_BAR_APP=${MENU_BAR_APP:-0}
@@ -42,14 +43,14 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Framewor
 ICON_NAME="AppIcon"
 ASSETS_CATALOG="$ROOT/Resources/Assets.xcassets"
 if [[ -d "$ASSETS_CATALOG" ]] && xcrun -f actool >/dev/null 2>&1; then
-  PARTIAL_PLIST="$ROOT/.build/actool-partial-info.plist"
   mkdir -p "$ROOT/.build"
   xcrun actool "$ASSETS_CATALOG" \
     --compile "$APP/Contents/Resources" \
     --platform macosx \
     --minimum-deployment-target "$MACOS_MIN_VERSION" \
     --app-icon AppIcon \
-    --output-partial-info-plist "$PARTIAL_PLIST" >/dev/null
+    --output-partial-info-plist "$ROOT/.build/actool-partial-info.plist" >/dev/null
+  rm -f "$ROOT/.build/actool-partial-info.plist"
 fi
 
 # Fallback: Convert Icon.icon to Icon.icns if present.
@@ -114,8 +115,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>
     <key>BuildMachineOSBuild</key><string>${OS_BUILD}</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
-    <key>NSPhotoLibraryUsageDescription</key><string>ApplePhotosDedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
-    <key>NSPhotoLibraryAddUsageDescription</key><string>ApplePhotosDedupe creates and updates the Review Duplicates album in Apple Photos.</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>PhotosDedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>PhotosDedupe creates and updates the Review Duplicates album in Apple Photos.</string>
     <key>BuildTimestamp</key><string>${BUILD_TIMESTAMP}</string>
     <key>GitCommit</key><string>${GIT_COMMIT}</string>
 </dict>
@@ -155,10 +156,10 @@ install_binary() {
   verify_binary_arches "$dest" "${ARCH_LIST[@]}"
 }
 
-install_binary "$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
+install_binary "$EXECUTABLE_SOURCE_NAME" "$APP/Contents/MacOS/$APP_NAME"
 
 # Bundle app resources (if any).
-APP_RESOURCES_DIR="$ROOT/Sources/$APP_NAME/Resources"
+APP_RESOURCES_DIR="$ROOT/Sources/$EXECUTABLE_SOURCE_NAME/Resources"
 if [[ -d "$APP_RESOURCES_DIR" ]]; then
   cp -R "$APP_RESOURCES_DIR/." "$APP/Contents/Resources/"
 fi

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>ApplePhotosDedupe — Keep the sharpest photo, stage the rest</title>
+  <title>PhotosDedupe — Keep the sharpest photo, stage the rest</title>
   <meta name="description" content="Native macOS Swift app that finds exact, recompressed, cropped, and rotated duplicate photos and videos in Apple Photos, picks one keeper, and stages candidates into a Review Duplicates album.">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
   <link rel="apple-touch-icon" href="assets/icon-256.png">
@@ -1104,14 +1104,14 @@
     <header class="topbar">
       <a class="brand" href="./">
         <img src="assets/icon-256.png" alt="" width="28" height="28" fetchpriority="high">
-        <span>ApplePhotosDedupe</span>
+        <span>PhotosDedupe</span>
       </a>
       <nav class="topnav" aria-label="Primary">
         <a href="#comparison">Why switch</a>
         <a href="#pipeline">How it scans</a>
         <a href="#keep-rules">Keep rules</a>
         <a href="#faq">FAQ</a>
-        <a class="nav-download" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/ApplePhotosDedupe-1.0.0.dmg">Download</a>
+        <a class="nav-download" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/PhotosDedupe-1.0.1.dmg">Download</a>
       </nav>
     </header>
 
@@ -1123,7 +1123,7 @@
             Scans RAW, HEIC, Live Photos, and videos locally on your Mac. Picks one keeper per group using clear rules and stages the rest into a Review Duplicates album so nothing is deleted behind your back.
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/ApplePhotosDedupe-1.0.0.dmg">
+            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/PhotosDedupe-1.0.1.dmg">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                 <polyline points="7 10 12 15 17 10"/>
@@ -1135,7 +1135,7 @@
               <span>View on GitHub</span>
             </a>
           </div>
-          <p class="hero-meta tabular">v1.0.0 &middot; macOS 15+ &middot; Universal (Apple Silicon &amp; Intel) &middot; Signed &amp; Apple-notarized DMG</p>
+          <p class="hero-meta tabular">v1.0.1 &middot; macOS 15+ &middot; Universal (Apple Silicon &amp; Intel) &middot; Signed &amp; Apple-notarized DMG</p>
         </div>
 
         <!-- Interactive preview of the actual duplicate grouping & KeepPolicy engine -->
@@ -1144,7 +1144,7 @@
             <div class="traffic-lights" aria-hidden="true">
               <span></span><span></span><span></span>
             </div>
-            <span class="window-title">ApplePhotosDedupe &mdash; Cascade Lake Group</span>
+            <span class="window-title">PhotosDedupe &mdash; Cascade Lake Group</span>
             <span class="window-status tabular" id="preview-status">3 staged &middot; 1 keeper</span>
           </div>
 
@@ -1322,7 +1322,7 @@
               <tr>
                 <th scope="col">Capability</th>
                 <th scope="col">Built-in Duplicates album</th>
-                <th scope="col" class="col-ours">ApplePhotosDedupe</th>
+                <th scope="col" class="col-ours">PhotosDedupe</th>
               </tr>
             </thead>
             <tbody>
@@ -1334,21 +1334,21 @@
               <tr>
                 <th scope="row">Rotated, resized &amp; cropped saves</th>
                 <td>Frequently misses <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span> rotations and chat re-saves</td>
-                <td class="col-ours">Dihedral rotation matching plus selectable <code>pHash</code>, <code>dHash</code>, <code>wHash</code>, and <code>Apple Vision</code></td>
+                <td class="col-ours">Symmetric <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span>/<span class="tabular">270&deg;</span> rotation matching across <code>pHash</code>, <code>dHash</code>, <code>wHash</code>, <code>Apple Vision</code>, and videos</td>
               </tr>
               <tr>
                 <th scope="row">Corrupt decode guard</th>
                 <td>Can merge onto a truncated file if its metadata looks newer</td>
-                <td class="col-ours">Verifies full image decode first; a damaged asset can never be elected keeper</td>
+                <td class="col-ours">Decodes primary image data via ImageIO; unreadable or corrupt files can never be elected keeper</td>
               </tr>
               <tr>
                 <th scope="row">Keep-rule control</th>
                 <td>Single &ldquo;Merge&rdquo; action with hidden tie-breakers</td>
-                <td class="col-ours">Explicit, inspectable ranking across Favorites, RAW fidelity, megapixels, GPS, and capture date</td>
+                <td class="col-ours">Explicit ranking across Favorites, RAW fidelity, megapixels, GPS, and capture date, plus per-photo Skip</td>
               </tr>
               <tr>
                 <th scope="row">Destructive risk</th>
-                <td>Merging deletes non-keepers in the same step</td>
+                <td>Merging moves non-keepers straight to Recently Deleted</td>
                 <td class="col-ours">Non-destructive staging into a <strong>Review Duplicates</strong> album inside Apple Photos</td>
               </tr>
             </tbody>
@@ -1365,26 +1365,26 @@
         <div class="tiers-layout">
           <article class="tier-card">
             <span class="tier-step tabular">Tier 2 &middot; Perceptual images &amp; Vision</span>
-            <h3>Catches recompressed exports without false positives</h3>
-            <p>Normalizes EXIF orientation on <span class="tabular">512 &times; 512</span> PhotoKit thumbnails, checks for truncation, and indexes signatures in a bit-sliced BK-tree so moving the similarity slider re-clusters thousands of photos without re-reading disk.</p>
+            <h3>Catches recompressed exports without burst chaining</h3>
+            <p>Normalizes EXIF orientation on <span class="tabular">512 &times; 512</span> thumbnails, separates uncached iCloud items from corrupt files, and indexes signatures in a metric BK-tree with star-pivot burst protection so moving the similarity slider re-clusters cached hashes off the main thread.</p>
             <ul class="tier-list">
-              <li><code>pHash</code> (<span class="tabular">64</span>-bit / <span class="tabular">256</span>-bit 2D-DCT via Accelerate <code>vDSP</code>) for HEIC-to-JPEG recompression and downscales.</li>
+              <li><code>pHash</code> (<span class="tabular">64</span>-bit 2D-DCT over pure AC frequencies via Accelerate <code>vDSP</code>) for HEIC-to-JPEG recompression and downscales.</li>
               <li><code>dHash</code> luminance gradients and <code>wHash</code> multiresolution 2D Haar wavelets.</li>
-              <li><code>VNGenerateImageFeaturePrintRequest</code> cosine distance for cropped, bordered, or <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span>/<span class="tabular">270&deg;</span> rotated copies.</li>
+              <li>Four-orientation <code>VNGenerateImageFeaturePrintRequest</code> cosine similarity for cropped, bordered, or <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span>/<span class="tabular">270&deg;</span> rotated copies.</li>
             </ul>
           </article>
 
           <div class="tier-stack">
             <article class="tier-card">
-              <span class="tier-step tabular">Tier 1 &middot; Byte-exact fast path</span>
-              <h3>Size bucket &rarr; 4 KB head/tail &rarr; SHA-256</h3>
-              <p>Groups <code>PHAssetResource</code> items by exact byte count first, hashes <span class="tabular">4 KB</span> head and tail slices, and streams full CryptoKit <code>SHA-256</code> only when sizes and partial digests collide.</p>
+              <span class="tier-step tabular">Tier 1 &middot; Byte-exact verification</span>
+              <h3>4 KB head/tail folder slices &amp; streaming SHA-256</h3>
+              <p>Local folders filter by byte count and <span class="tabular">4 KB</span> head/tail slices before streaming CryptoKit <code>SHA-256</code>; Apple Photos streams public <code>PHAssetResource</code> bytes on candidate clusters to confirm exact matches.</p>
             </article>
 
             <article class="tier-card">
               <span class="tier-step tabular">Tier 3 &middot; Videos &amp; Live Photos</span>
               <h3>Hardware keyframe sampling via VideoToolbox</h3>
-              <p>Pre-filters clips by duration tolerance, trims intro/outro frames, decodes keyframes on hardware through <code>AVAssetImageGenerator</code>, and preserves paired Live Photo motion over flattened stills.</p>
+              <p>Pre-filters clips by duration tolerance, samples keyframes at <span class="tabular">15%</span>, <span class="tabular">50%</span>, and <span class="tabular">85%</span> through <code>AVAssetImageGenerator</code> with <span class="tabular">90&deg;</span> rotation matching, and preserves paired Live Photos over flattened stills.</p>
             </article>
           </div>
         </div>
@@ -1431,12 +1431,12 @@
           <aside class="install-panel" aria-labelledby="install-heading">
             <h3 id="install-heading">Install in 30 seconds</h3>
             <ol class="install-steps">
-              <li>Download the notarized disk image below and drag <strong>ApplePhotosDedupe</strong> into <strong>Applications</strong>.</li>
+              <li>Download the notarized disk image below and drag <strong>PhotosDedupe</strong> into <strong>Applications</strong>.</li>
               <li>Open the app and grant Apple Photos access when macOS prompts.</li>
               <li>Run a scan, inspect keepers side by side, and click <strong>Stage to Review Duplicates</strong>.</li>
             </ol>
-            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/ApplePhotosDedupe-1.0.0.dmg">
-              <span>Download ApplePhotosDedupe 1.0.0</span>
+            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/PhotosDedupe-1.0.1.dmg">
+              <span>Download PhotosDedupe 1.0.1</span>
             </a>
             <pre class="code-block" role="region" aria-label="Build from source commands" tabindex="0"><code>git clone https://github.com/cwmoriarty/apple-photos-dedupe.git
 cd apple-photos-dedupe
@@ -1452,16 +1452,16 @@ swift test &amp;&amp; SIGNING_MODE=adhoc ./Scripts/package_app.sh release</code>
 
         <div class="faq-list">
           <details name="faq" open>
-            <summary>Does ApplePhotosDedupe delete anything automatically?</summary>
+            <summary>Does PhotosDedupe delete anything automatically?</summary>
             <p>No. Staging creates or updates a standard top-level album named <strong>Review Duplicates</strong> inside Apple Photos using PhotoKit and adds only the non-keeper candidates. You review that album inside Apple Photos and delete whenever you are ready.</p>
           </details>
           <details name="faq">
             <summary>Does any photo data leave my Mac?</summary>
-            <p>Never. The app runs inside the macOS App Sandbox with zero network entitlements, analytics SDKs, or cloud endpoints. Hashes live in a local SQLite database on your Mac.</p>
+            <p>Never to us or any third party. PhotosDedupe runs inside the macOS App Sandbox with zero network client or server entitlements and zero analytics SDKs. If you turn on <strong>Allow iCloud downloads</strong>, macOS PhotoKit (<code>photolibraryd</code>) may download your own iCloud Photos originals from Apple during a scan.</p>
           </details>
           <details name="faq">
             <summary>What happens if I use iCloud Photos with Optimize Mac Storage?</summary>
-            <p>You can keep scanning restricted to local thumbnails and resources already on disk, or opt in to allowing PhotoKit network fetches when comparing full-resolution originals stored in iCloud.</p>
+            <p>By default, <strong>Allow iCloud downloads</strong> is off: PhotosDedupe scans only local assets already on disk and cleanly skips iCloud-only items without marking them corrupt. Turn it on whenever you want PhotoKit to fetch iCloud originals.</p>
           </details>
           <details name="faq">
             <summary>What happens if I run Stage twice?</summary>
@@ -1472,7 +1472,7 @@ swift test &amp;&amp; SIGNING_MODE=adhoc ./Scripts/package_app.sh release</code>
     </main>
 
     <footer class="site-footer">
-      <span>ApplePhotosDedupe &mdash; Native PhotoKit duplicate finder for macOS</span>
+      <span>PhotosDedupe &mdash; Native PhotoKit duplicate finder for macOS</span>
       <nav class="footer-links" aria-label="Footer">
         <a href="privacy.html">Privacy Policy</a>
         <a href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest">Releases</a>

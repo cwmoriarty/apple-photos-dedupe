@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>Privacy Policy — ApplePhotosDedupe</title>
-  <meta name="description" content="Privacy Policy for ApplePhotosDedupe. All photo and video scanning runs locally on your Mac with zero network access or data collection.">
+  <title>Privacy Policy — PhotosDedupe</title>
+  <meta name="description" content="Privacy Policy for PhotosDedupe. All photo and video analysis runs locally on your Mac inside the macOS App Sandbox with zero data collection.">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
   <link rel="apple-touch-icon" href="assets/icon-256.png">
   <style>
@@ -229,28 +229,28 @@
     <header>
       <a class="brand" href="./">
         <img src="assets/icon-256.png" alt="" width="28" height="28">
-        <span>ApplePhotosDedupe</span>
+        <span>PhotosDedupe</span>
       </a>
       <a href="./">Back to homepage</a>
     </header>
 
     <main>
       <h1>Privacy Policy</h1>
-      <p class="effective tabular">Effective date: 2026-12-06</p>
+      <p class="effective tabular">Effective date: 2026-12-08</p>
 
       <h2>1. Zero Data Collection</h2>
-      <p>ApplePhotosDedupe (distributed on the Mac App Store and TestFlight as <strong>PhotosDedupe</strong>) does not collect, transmit, store, or share any personal data, photos, videos, metadata, usage analytics, crash telemetry, or identifiers outside your Mac.</p>
+      <p><strong>PhotosDedupe</strong> does not collect, transmit, store, or share any personal data, photos, videos, metadata, usage analytics, crash telemetry, or identifiers outside your Mac.</p>
 
       <h2>2. Local-Only Processing and App Sandbox</h2>
       <ul>
         <li>All photo and video analysis runs locally on your Mac inside the macOS App Sandbox.</li>
-        <li>The app holds zero network client or server entitlements and makes zero outbound network connections.</li>
-        <li>Apple Photos access is requested solely through Apple&rsquo;s system PhotoKit permission prompt to read photo thumbnails/resources and add duplicate candidates to the <strong>Review Duplicates</strong> album.</li>
-        <li>Local folder access occurs only for folders you explicitly select through the macOS Open dialog.</li>
+        <li>The app binary holds zero network client or server entitlements and makes no direct network connections. If you explicitly enable <strong>Allow iCloud downloads</strong>, macOS PhotoKit (<code>photolibraryd</code>) may download your own iCloud Photos originals from Apple during a scan; when left off (the default), iCloud-only items remain untouched in iCloud.</li>
+        <li>Apple Photos access is requested solely through Apple&rsquo;s system PhotoKit permission prompt to read photo thumbnails and resources and add duplicate candidates to the <strong>Review Duplicates</strong> album.</li>
+        <li>Local folder access occurs only for folders you explicitly select through the macOS Open dialog, and symbolic links pointing outside the chosen folder are skipped.</li>
       </ul>
 
       <h2>3. Local Hash Cache</h2>
-      <p>To speed up repeat scans, perceptual and cryptographic hashes are cached locally on your Mac inside the app&rsquo;s sandboxed Application Support container (<code>hash_cache_v1.sqlite</code>). Removing the app or clearing its container deletes this cache completely.</p>
+      <p>To speed up repeat scans, perceptual and cryptographic hashes are cached locally on your Mac inside the app&rsquo;s sandboxed Application Support container (<code>PhotosDedupe/hash_cache_v1.sqlite</code>). Removing the app or clearing its container deletes this cache completely.</p>
 
       <h2>4. Open Source Verification</h2>
       <p>The complete source code is publicly auditable at <a href="https://github.com/cwmoriarty/apple-photos-dedupe">github.com/cwmoriarty/apple-photos-dedupe</a>.</p>

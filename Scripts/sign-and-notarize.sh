@@ -14,7 +14,7 @@ if [[ -f "${APPLE_KEYS_DIR}/apple-signing.env" ]]; then
   source "${APPLE_KEYS_DIR}/apple-signing.env"
 fi
 
-APP_NAME=${APP_NAME:-ApplePhotosDedupe}
+APP_NAME=${APP_NAME:-PhotosDedupe}
 BUNDLE_ID=${BUNDLE_ID:-com.cwmoriarty.apple-photos-dedupe}
 ARCHES=${ARCHES:-"arm64 x86_64"}
 DIST_DIR="$ROOT/dist"
@@ -26,11 +26,18 @@ DMG_PATH="$DIST_DIR/${APP_NAME}-${MARKETING_VERSION}.dmg"
 TMP_DIR="$(mktemp -d)"
 KC="${TMP_DIR}/signing.keychain-db"
 KPW="$(openssl rand -hex 16)"
-ORIG_KCS=$(security list-keychains -d user | tr -d '"')
+ORIG_KCS=()
+while IFS= read -r kc_line; do
+  kc_trimmed="$(printf '%s' "$kc_line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
+  if [[ -n "$kc_trimmed" ]]; then
+    ORIG_KCS+=("$kc_trimmed")
+  fi
+done < <(security list-keychains -d user)
 
 cleanup() {
-  # shellcheck disable=SC2086
-  security list-keychains -d user -s ${ORIG_KCS} >/dev/null 2>&1 || true
+  if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+    security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+  fi
   security delete-keychain "${KC}" >/dev/null 2>&1 || true
   rm -rf "${TMP_DIR}"
 }
@@ -45,8 +52,7 @@ if [[ -n "${DEVID_PRIVATE_KEY:-}" && -f "${DEVID_PRIVATE_KEY}" ]]; then
   security import "${DEVID_CERT}" -k "${KC}" -T /usr/bin/codesign >/dev/null
   security import "${DEVID_PRIVATE_KEY}" -k "${KC}" -T /usr/bin/codesign >/dev/null
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KPW}" "${KC}" >/dev/null
-  # shellcheck disable=SC2086
-  security list-keychains -d user -s "${KC}" ${ORIG_KCS}
+  security list-keychains -d user -s "${KC}" "${ORIG_KCS[@]}"
 fi
 
 if [[ -z "${APP_IDENTITY:-}" ]]; then
@@ -107,8 +113,6 @@ xcrun stapler validate "$DMG_PATH"
 xcrun stapler staple "$APP_BUNDLE"
 xcrun stapler validate "$APP_BUNDLE"
 
-xattr -cr "$APP_BUNDLE"
-find "$APP_BUNDLE" -name '._*' -delete
 /usr/bin/ditto --norsrc -c -k --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
 spctl --assess --type execute --verbose "$APP_BUNDLE"

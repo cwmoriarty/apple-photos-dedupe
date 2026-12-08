@@ -17,15 +17,64 @@ public struct CachedAssetRecord: Sendable {
     public let assetID: String
     public let modificationTimestamp: Double
     public let byteSize: Int64
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let duration: Double
+    public let filename: String?
+    public let uti: String?
     public let partialSHA256: String?
     public let fullSHA256: String?
     public let signature: ImageSignature?
 }
 
+public struct CacheUpsertEntry: Sendable {
+    public let assetID: String
+    public let modificationTimestamp: Double
+    public let byteSize: Int64
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let duration: Double
+    public let filename: String?
+    public let uti: String?
+    public let partialSHA256: String?
+    public let fullSHA256: String?
+    public let signature: ImageSignature?
+
+    public init(
+        assetID: String,
+        modificationTimestamp: Double,
+        byteSize: Int64,
+        pixelWidth: Int = 0,
+        pixelHeight: Int = 0,
+        duration: Double = 0,
+        filename: String? = nil,
+        uti: String? = nil,
+        partialSHA256: String? = nil,
+        fullSHA256: String? = nil,
+        signature: ImageSignature? = nil
+    ) {
+        self.assetID = assetID
+        self.modificationTimestamp = modificationTimestamp
+        self.byteSize = byteSize
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.duration = duration
+        self.filename = filename
+        self.uti = uti
+        self.partialSHA256 = partialSHA256
+        self.fullSHA256 = fullSHA256
+        self.signature = signature
+    }
+}
+
 /// Persistent SQLite3 WAL cache keyed by (asset_id, mod_timestamp, byte_size).
-/// All queries use parameterized sqlite3_bind_* calls to prevent SQL injection on arbitrary filenames.
+/// Reuses prepared statements, supports batched transactions, and refuses to persist corrupt or iCloud-skipped signatures.
 public actor HashCacheStore {
     nonisolated(unsafe) private var db: OpaquePointer?
+    nonisolated(unsafe) private var lookupStmt: OpaquePointer?
+    nonisolated(unsafe) private var upsertStmt: OpaquePointer?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     public static func defaultDatabaseURL() throws -> URL {
         let base = try FileManager.default.url(
@@ -34,9 +83,16 @@ public actor HashCacheStore {
             appropriateFor: nil,
             create: true
         )
-        let dir = base.appendingPathComponent("ApplePhotosDedupe", isDirectory: true)
+        let dir = base.appendingPathComponent("PhotosDedupe", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("hash_cache_v1.sqlite")
+        let dbFile = dir.appendingPathComponent("hash_cache_v1.sqlite")
+        let legacyFile = base.appendingPathComponent("ApplePhotosDedupe/hash_cache_v1.sqlite")
+        if !FileManager.default.fileExists(atPath: dbFile.path),
+           FileManager.default.fileExists(atPath: legacyFile.path)
+        {
+            try? FileManager.default.moveItem(at: legacyFile, to: dbFile)
+        }
+        return dbFile
     }
 
     public init(databaseURL: URL? = nil) throws {
@@ -59,6 +115,11 @@ public actor HashCacheStore {
             asset_id TEXT PRIMARY KEY NOT NULL,
             mod_timestamp REAL NOT NULL,
             byte_size INTEGER NOT NULL,
+            pixel_width INTEGER NOT NULL DEFAULT 0,
+            pixel_height INTEGER NOT NULL DEFAULT 0,
+            duration REAL NOT NULL DEFAULT 0,
+            filename TEXT,
+            uti TEXT,
             partial_sha256 TEXT,
             full_sha256 TEXT,
             signature_json BLOB
@@ -70,26 +131,66 @@ public actor HashCacheStore {
             sqlite3_free(errMsg)
             throw HashCacheError.sqlFailed(message)
         }
-    }
 
-    deinit {
-        if let db {
-            sqlite3_close(db)
+        // Migrate v1.0.0 databases seamlessly if columns were added in v1.0.1.
+        let migrations = [
+            "ALTER TABLE asset_hashes ADD COLUMN pixel_width INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE asset_hashes ADD COLUMN pixel_height INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE asset_hashes ADD COLUMN duration REAL NOT NULL DEFAULT 0;",
+            "ALTER TABLE asset_hashes ADD COLUMN filename TEXT;",
+            "ALTER TABLE asset_hashes ADD COLUMN uti TEXT;",
+        ]
+        for sql in migrations {
+            sqlite3_exec(handle, sql, nil, nil, nil)
         }
-    }
 
-    public func lookup(assetID: String, modificationTimestamp: Double, byteSize: Int64) throws -> CachedAssetRecord? {
-        guard let db else { return nil }
-        let sql = """
-        SELECT mod_timestamp, byte_size, partial_sha256, full_sha256, signature_json
+        let lookupSQL = """
+        SELECT mod_timestamp, byte_size, pixel_width, pixel_height, duration, filename, uti, partial_sha256, full_sha256, signature_json
         FROM asset_hashes
         WHERE asset_id = ?1;
         """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        var lStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, lookupSQL, -1, &lStmt, nil) == SQLITE_OK else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(handle)))
         }
-        defer { sqlite3_finalize(stmt) }
+        self.lookupStmt = lStmt
+
+        let upsertSQL = """
+        INSERT INTO asset_hashes (
+            asset_id, mod_timestamp, byte_size, pixel_width, pixel_height, duration, filename, uti, partial_sha256, full_sha256, signature_json
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(asset_id) DO UPDATE SET
+            mod_timestamp = excluded.mod_timestamp,
+            byte_size = CASE WHEN excluded.byte_size > 0 THEN excluded.byte_size ELSE asset_hashes.byte_size END,
+            pixel_width = CASE WHEN excluded.pixel_width > 0 THEN excluded.pixel_width ELSE asset_hashes.pixel_width END,
+            pixel_height = CASE WHEN excluded.pixel_height > 0 THEN excluded.pixel_height ELSE asset_hashes.pixel_height END,
+            duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE asset_hashes.duration END,
+            filename = COALESCE(excluded.filename, asset_hashes.filename),
+            uti = COALESCE(excluded.uti, asset_hashes.uti),
+            partial_sha256 = COALESCE(excluded.partial_sha256, asset_hashes.partial_sha256),
+            full_sha256 = COALESCE(excluded.full_sha256, asset_hashes.full_sha256),
+            signature_json = COALESCE(excluded.signature_json, asset_hashes.signature_json);
+        """
+        var uStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, upsertSQL, -1, &uStmt, nil) == SQLITE_OK else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(handle)))
+        }
+        self.upsertStmt = uStmt
+    }
+
+    deinit {
+        if let lookupStmt { sqlite3_finalize(lookupStmt) }
+        if let upsertStmt { sqlite3_finalize(upsertStmt) }
+        if let db { sqlite3_close(db) }
+    }
+
+    /// Look up by assetID and modificationTimestamp. When expectedByteSize > 0, byte_size must also match.
+    public func lookup(assetID: String, modificationTimestamp: Double, byteSize: Int64 = 0) throws -> CachedAssetRecord? {
+        guard let stmt = lookupStmt else { return nil }
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        defer { sqlite3_reset(stmt) }
 
         bindText(stmt, index: 1, value: assetID)
 
@@ -99,22 +200,38 @@ public actor HashCacheStore {
 
         let cachedMod = sqlite3_column_double(stmt, 0)
         let cachedSize = sqlite3_column_int64(stmt, 1)
-        // Invalidate when modification timestamp or byte size changed.
-        guard abs(cachedMod - modificationTimestamp) < 0.001, cachedSize == byteSize else {
+        guard abs(cachedMod - modificationTimestamp) < 0.001 else {
+            return nil
+        }
+        if byteSize > 0 && cachedSize > 0 && cachedSize != byteSize {
             return nil
         }
 
-        let partial = columnText(stmt, index: 2)
-        let full = columnText(stmt, index: 3)
+        let width = Int(sqlite3_column_int64(stmt, 2))
+        let height = Int(sqlite3_column_int64(stmt, 3))
+        let duration = sqlite3_column_double(stmt, 4)
+        let filename = columnText(stmt, index: 5)
+        let uti = columnText(stmt, index: 6)
+        let partial = columnText(stmt, index: 7)
+        let full = columnText(stmt, index: 8)
         var sig: ImageSignature?
-        if let blob = columnData(stmt, index: 4) {
-            sig = try? JSONDecoder().decode(ImageSignature.self, from: blob)
+        if let blob = columnData(stmt, index: 9),
+           let decoded = try? decoder.decode(ImageSignature.self, from: blob),
+           !decoded.isCorrupt,
+           !decoded.isSkippedICloud
+        {
+            sig = decoded
         }
 
         return CachedAssetRecord(
             assetID: assetID,
             modificationTimestamp: cachedMod,
             byteSize: cachedSize,
+            pixelWidth: width,
+            pixelHeight: height,
+            duration: duration,
+            filename: filename,
+            uti: uti,
             partialSHA256: partial,
             fullSHA256: full,
             signature: sig
@@ -125,42 +242,88 @@ public actor HashCacheStore {
         assetID: String,
         modificationTimestamp: Double,
         byteSize: Int64,
+        pixelWidth: Int = 0,
+        pixelHeight: Int = 0,
+        duration: Double = 0,
+        filename: String? = nil,
+        uti: String? = nil,
         partialSHA256: String?,
         fullSHA256: String?,
         signature: ImageSignature?
     ) throws {
-        guard let db else { return }
-        let sql = """
-        INSERT INTO asset_hashes (asset_id, mod_timestamp, byte_size, partial_sha256, full_sha256, signature_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        ON CONFLICT(asset_id) DO UPDATE SET
-            mod_timestamp = excluded.mod_timestamp,
-            byte_size = excluded.byte_size,
-            partial_sha256 = COALESCE(excluded.partial_sha256, asset_hashes.partial_sha256),
-            full_sha256 = COALESCE(excluded.full_sha256, asset_hashes.full_sha256),
-            signature_json = COALESCE(excluded.signature_json, asset_hashes.signature_json);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+        try executeSingleUpsert(CacheUpsertEntry(
+            assetID: assetID,
+            modificationTimestamp: modificationTimestamp,
+            byteSize: byteSize,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            duration: duration,
+            filename: filename,
+            uti: uti,
+            partialSHA256: partialSHA256,
+            fullSHA256: fullSHA256,
+            signature: signature
+        ))
+    }
+
+    public func upsertBatch(_ entries: [CacheUpsertEntry]) throws {
+        guard let db, !entries.isEmpty else { return }
+        if sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) != SQLITE_OK {
             throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
-        defer { sqlite3_finalize(stmt) }
+        do {
+            for entry in entries {
+                try executeSingleUpsert(entry)
+            }
+            if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        } catch {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
+        }
+    }
 
-        bindText(stmt, index: 1, value: assetID)
-        sqlite3_bind_double(stmt, 2, modificationTimestamp)
-        sqlite3_bind_int64(stmt, 3, byteSize)
-        bindOptionalText(stmt, index: 4, value: partialSHA256)
-        bindOptionalText(stmt, index: 5, value: fullSHA256)
+    private func executeSingleUpsert(_ entry: CacheUpsertEntry) throws {
+        guard let db, let stmt = upsertStmt else { return }
+        let safeSignature: ImageSignature? = {
+            guard let sig = entry.signature, !sig.isCorrupt, !sig.isSkippedICloud else { return nil }
+            return sig
+        }()
 
-        if let signature, let encoded = try? JSONEncoder().encode(signature) {
-            bindData(stmt, index: 6, data: encoded)
+        // Never insert an empty/poisoned row when decode failed or iCloud download was skipped.
+        if safeSignature == nil && entry.partialSHA256 == nil && entry.fullSHA256 == nil {
+            return
+        }
+
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        defer { sqlite3_reset(stmt) }
+
+        bindText(stmt, index: 1, value: entry.assetID)
+        sqlite3_bind_double(stmt, index: 2, value: entry.modificationTimestamp)
+        sqlite3_bind_int64(stmt, 3, entry.byteSize)
+        sqlite3_bind_int64(stmt, 4, Int64(entry.pixelWidth))
+        sqlite3_bind_int64(stmt, 5, Int64(entry.pixelHeight))
+        sqlite3_bind_double(stmt, index: 6, value: entry.duration)
+        bindOptionalText(stmt, index: 7, value: entry.filename)
+        bindOptionalText(stmt, index: 8, value: entry.uti)
+        bindOptionalText(stmt, index: 9, value: entry.partialSHA256)
+        bindOptionalText(stmt, index: 10, value: entry.fullSHA256)
+
+        if let safeSignature, let encoded = try? encoder.encode(safeSignature) {
+            bindData(stmt, index: 11, data: encoded)
         } else {
-            sqlite3_bind_null(stmt, 6)
+            sqlite3_bind_null(stmt, 11)
         }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
+    }
+
+    private func sqlite3_bind_double(_ stmt: OpaquePointer?, index: Int32, value: Double) {
+        _ = SQLite3.sqlite3_bind_double(stmt, index, value)
     }
 
     private func bindText(_ stmt: OpaquePointer?, index: Int32, value: String) {

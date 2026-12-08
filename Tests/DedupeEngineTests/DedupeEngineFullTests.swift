@@ -278,23 +278,177 @@ struct DedupeEngineFullTests {
 
     // MARK: - 7. Apple Vision FeaturePrint & Tier 3 Video Keyframe Matching
 
-    @Test("Apple Vision FeaturePrint distinguishes duplicate vs unrelated scenes")
+    @Test("Apple Vision FeaturePrint distinguishes duplicate vs unrelated scenes and supports 90-degree rotation")
     func visionFeaturePrintSimilarity() throws {
         let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let rot90 = try makeScenePNGAndJPEG(rotated90: true, distinctScene: false)
         let other = try makeScenePNGAndJPEG(rotated90: false, distinctScene: true)
 
         let sigPNG = PerceptualHasher.analyzeImageData(base.png, computeVisionPrint: true)
         let sigJPEG = PerceptualHasher.analyzeImageData(base.jpeg, computeVisionPrint: true)
+        let sigRot = PerceptualHasher.analyzeImageData(rot90.jpeg, computeVisionPrint: true)
         let sigOther = PerceptualHasher.analyzeImageData(other.png, computeVisionPrint: true)
 
         #expect(sigPNG.visionPrint != nil)
         let dupSim = PerceptualHasher.similarityPercent(sigPNG, sigJPEG, algorithm: .visionFeaturePrint, matchRotations: false)
         let otherSim = PerceptualHasher.similarityPercent(sigPNG, sigOther, algorithm: .visionFeaturePrint, matchRotations: false)
+        let rotOnSim = PerceptualHasher.similarityPercent(sigPNG, sigRot, algorithm: .visionFeaturePrint, matchRotations: true)
+        let rotOnSym = PerceptualHasher.similarityPercent(sigRot, sigPNG, algorithm: .visionFeaturePrint, matchRotations: true)
         #expect(dupSim >= 85)
         #expect(otherSim < dupSim)
+        #expect(rotOnSim >= 85)
+        #expect(rotOnSim == rotOnSym)
     }
 
-    @Test("VideoKeyframeHasher groups resized duplicate video clips and keeps higher resolution")
+    @Test("Switching from pHash to Apple Vision backfills real Vision prints instead of falling back to pHash")
+    func visionBackfillAfterPHashScan() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-backfill-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let rot90 = try makeScenePNGAndJPEG(rotated90: true, distinctScene: false)
+        try base.png.write(to: dir.appendingPathComponent("Scene.png"))
+        try rot90.jpeg.write(to: dir.appendingPathComponent("Scene_Rot90.jpg"))
+
+        let cache = try HashCacheStore(databaseURL: dir.appendingPathComponent("backfill.sqlite"))
+        let scanner = PhotoLibraryScanner(cacheStore: cache)
+        let initial = try await scanner.scanLocalFolder(
+            at: dir,
+            algorithm: .pHash,
+            minSimilarityPercent: 90,
+            matchRotations: true,
+            policy: KeepPolicy()
+        )
+        // Before backfill, visionPrints are empty so Vision clustering returns 0 perceptual groups (never fakes pHash as Vision)
+        #expect(initial.records.allSatisfy { $0.signature.visionPrints.isEmpty })
+        let beforeGroups = PhotoLibraryScanner.recluster(
+            records: initial.records,
+            algorithm: .visionFeaturePrint,
+            minSimilarityPercent: 85,
+            matchRotations: true,
+            policy: KeepPolicy()
+        )
+        #expect(beforeGroups.isEmpty)
+
+        // Backfill Vision prints on demand and recluster
+        let backfilled = try await scanner.backfillVisionSignatures(
+            for: initial.records,
+            folderURL: dir,
+            allowICloudDownloads: false
+        )
+        #expect(backfilled.allSatisfy { $0.signature.visionPrints.count == 4 })
+        let afterGroups = PhotoLibraryScanner.recluster(
+            records: backfilled,
+            algorithm: .visionFeaturePrint,
+            minSimilarityPercent: 85,
+            matchRotations: true,
+            policy: KeepPolicy()
+        )
+        #expect(afterGroups.count == 1)
+        #expect(afterGroups.first?.assets.count == 2)
+    }
+
+    @Test("pHash excludes DC bias, rotational similarity is strictly symmetric, and burst chains do not collapse into megagroups")
+    func pHashDCInvarianceSymmetryAndBurstGuard() throws {
+        // 1. Uniform brightness offset must not flip bit 0 of pHash
+        var darkGrid = [Float](repeating: 0, count: 32 * 32)
+        for r in 0..<32 {
+            for c in 0..<32 {
+                darkGrid[r * 32 + c] = Float((r * 7 + c * 13) % 40) - 25.0 // negative mean -> negative DC!
+            }
+        }
+        let brightGrid = darkGrid.map { $0 + 180.0 } // positive mean -> large positive DC!
+        #expect(PerceptualHasher.computePHash64(grid32: darkGrid) == PerceptualHasher.computePHash64(grid32: brightGrid))
+
+        // 2. Rotational similarity must be strictly symmetric for pHash, dHash, and wHash
+        let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let rot90 = try makeScenePNGAndJPEG(rotated90: true, distinctScene: false)
+        let sigA = PerceptualHasher.analyzeImageData(base.png)
+        let sigB = PerceptualHasher.analyzeImageData(rot90.jpeg)
+        for algo in [PerceptualAlgorithm.pHash, .dHash, .wHash] {
+            let ab = PerceptualHasher.similarityPercent(sigA, sigB, algorithm: algo, matchRotations: true)
+            let ba = PerceptualHasher.similarityPercent(sigB, sigA, algorithm: algo, matchRotations: true)
+            #expect(ab == ba)
+        }
+
+        // 3. Burst chain where adjacent frames differ by 6 bits (91%), while ends differ by 24 bits (62%)
+        let h0: UInt64 = 0
+        let h1: UInt64 = 0b11_1111 // 6 bits from h0 (91%)
+        let h2: UInt64 = 0b1111_1111_1111 // 6 bits from h1, 12 bits from h0 (81%)
+        let h3: UInt64 = 0b0011_1111_1111_1111_1111 // 6 bits from h2, 18 bits from h0 (72%)
+        let h4: UInt64 = 0b1111_1111_1111_1111_1111_1111 // 6 bits from h3, 24 bits from h0 (62%)
+        let chainItems: [(id: String, sig: ImageSignature)] = [
+            ("S0", ImageSignature(pHashes: [h0], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)),
+            ("S1", ImageSignature(pHashes: [h1], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)),
+            ("S2", ImageSignature(pHashes: [h2], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)),
+            ("S3", ImageSignature(pHashes: [h3], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)),
+            ("S4", ImageSignature(pHashes: [h4], dHashes: [0], wHashes: [0], visionPrint: nil, isCorrupt: false)),
+        ]
+        let clusters = BKTreeClusterer.cluster(items: chainItems, algorithm: .pHash, minSimilarityPercent: 90, matchRotations: false)
+        for cluster in clusters {
+            // S0 and S4 are only 62% similar and must never be placed in the same duplicate group
+            #expect(!(cluster.memberIDs.contains("S0") && cluster.memberIDs.contains("S4")))
+        }
+    }
+
+    @Test("EXIF orientation swaps portrait dimensions, symlinks outside folder are skipped, and corrupt signatures never poison SQLite cache")
+    func exifOrientationSymlinkGuardAndNoCorruptCachePoisoning() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("audit-\(UUID().uuidString)", isDirectory: true)
+        let scanDir = root.appendingPathComponent("inside", isDirectory: true)
+        let outsideDir = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: scanDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Write a 480x360 buffer with EXIF Orientation = 6 (90° CW -> displayed as 360x480 portrait)
+        let base = try makeScenePNGAndJPEG(rotated90: false, distinctScene: false)
+        let src = try #require(CGImageSourceCreateWithData(base.png as CFData, nil))
+        let cg = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        let exifURL = scanDir.appendingPathComponent("Portrait_EXIF6.jpg")
+        let dest = try #require(CGImageDestinationCreateWithURL(exifURL as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cg, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let analyzed = PerceptualHasher.analyzeImageFile(at: exifURL)
+        #expect(analyzed.pixelWidth == 360)
+        #expect(analyzed.pixelHeight == 480)
+
+        // Write an external duplicate outside scanDir and symlink it inside scanDir
+        let outsideFile = outsideDir.appendingPathComponent("SecretOutside.jpg")
+        try base.jpeg.write(to: outsideFile)
+        let symlinkInside = scanDir.appendingPathComponent("LinkedOutside.jpg")
+        try FileManager.default.createSymbolicLink(at: symlinkInside, withDestinationURL: outsideFile)
+
+        let dbURL = root.appendingPathComponent("audit-cache.sqlite")
+        let store = try HashCacheStore(databaseURL: dbURL)
+
+        // Corrupt signature upsert must not poison SQLite cache
+        try await store.upsert(
+            assetID: "transient-icloud-miss",
+            modificationTimestamp: 100.0,
+            byteSize: 2048,
+            partialSHA256: nil,
+            fullSHA256: nil,
+            signature: .corrupt
+        )
+        let cachedCorrupt = try await store.lookup(assetID: "transient-icloud-miss", modificationTimestamp: 100.0, byteSize: 2048)
+        #expect(cachedCorrupt?.signature == nil)
+
+        let scanner = PhotoLibraryScanner(cacheStore: store)
+        let session = try await scanner.scanLocalFolder(
+            at: scanDir,
+            algorithm: .pHash,
+            minSimilarityPercent: 88,
+            matchRotations: true,
+            policy: KeepPolicy()
+        )
+        // Only Portrait_EXIF6.jpg should be scanned; LinkedOutside.jpg symlink must be ignored
+        #expect(session.scannedCount == 1)
+        #expect(session.records.first?.asset.filename == "Portrait_EXIF6.jpg")
+    }
+
+    @Test("VideoKeyframeHasher groups resized and rotated duplicate video clips and preserves dimensions on cached repeat scans")
     func videoKeyframeDeduplication() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vid-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -302,31 +456,50 @@ struct DedupeEngineFullTests {
 
         let hiResURL = dir.appendingPathComponent("Clip_1080p.mp4")
         let loResURL = dir.appendingPathComponent("Clip_480p.mp4")
+        let rotURL = dir.appendingPathComponent("Clip_Rot90.mp4")
         let diffURL = dir.appendingPathComponent("OtherClip.mp4")
 
-        try await writeTestMP4(to: hiResURL, width: 320, height: 240, distinctScene: false)
-        try await writeTestMP4(to: loResURL, width: 160, height: 120, distinctScene: false)
-        try await writeTestMP4(to: diffURL, width: 320, height: 240, distinctScene: true)
+        try await writeTestMP4(to: hiResURL, width: 320, height: 240, rotated90: false, distinctScene: false)
+        try await writeTestMP4(to: loResURL, width: 160, height: 120, rotated90: false, distinctScene: false)
+        try await writeTestMP4(to: rotURL, width: 240, height: 320, rotated90: true, distinctScene: false)
+        try await writeTestMP4(to: diffURL, width: 320, height: 240, rotated90: false, distinctScene: true)
 
         let cache = try HashCacheStore(databaseURL: dir.appendingPathComponent("vid-cache.sqlite"))
         let scanner = PhotoLibraryScanner(cacheStore: cache)
-        let session = try await scanner.scanLocalFolder(
+        let session1 = try await scanner.scanLocalFolder(
             at: dir,
             algorithm: .pHash,
             minSimilarityPercent: 88,
-            matchRotations: false,
+            matchRotations: true,
             policy: KeepPolicy()
         )
 
-        #expect(session.groups.count == 1)
-        let group = try #require(session.groups.first)
-        #expect(group.matchTier == .videoKeyframes)
-        #expect(group.assets.count == 2)
-        let keeper = try #require(group.assets.first(where: { $0.id == group.keeperID }))
-        #expect(keeper.filename == "Clip_1080p.mp4")
+        #expect(session1.groups.count == 1)
+        let group1 = try #require(session1.groups.first)
+        #expect(group1.matchTier == .videoKeyframes)
+        #expect(group1.assets.count == 3)
+        let keeper1 = try #require(group1.assets.first(where: { $0.id == group1.keeperID }))
+        #expect(keeper1.filename == "Clip_1080p.mp4")
+
+        // Second scan hits SQLite cache and MUST preserve video pixel dimensions & duration so Clip_1080p.mp4 still wins!
+        let session2 = try await scanner.scanLocalFolder(
+            at: dir,
+            algorithm: .pHash,
+            minSimilarityPercent: 88,
+            matchRotations: true,
+            policy: KeepPolicy()
+        )
+        #expect(session2.cacheHitCount == 4)
+        let group2 = try #require(session2.groups.first)
+        #expect(group2.assets.count == 3)
+        let keeper2 = try #require(group2.assets.first(where: { $0.id == group2.keeperID }))
+        #expect(keeper2.filename == "Clip_1080p.mp4")
+        #expect(keeper2.pixelWidth == 320)
+        #expect(keeper2.pixelHeight == 240)
+        #expect(keeper2.duration > 0.5)
     }
 
-    private func writeTestMP4(to url: URL, width: Int, height: Int, distinctScene: Bool) async throws {
+    private func writeTestMP4(to url: URL, width: Int, height: Int, rotated90: Bool = false, distinctScene: Bool) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -344,7 +517,7 @@ struct DedupeEngineFullTests {
         writer.startWriting()
         writer.startSession(atSourceTime: .zero)
 
-        let sceneData = try makeScenePNGAndJPEG(rotated90: false, distinctScene: distinctScene).png
+        let sceneData = try makeScenePNGAndJPEG(rotated90: rotated90, distinctScene: distinctScene).png
         let nsImg = try #require(NSImage(data: sceneData))
         let cgImg = try #require(nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil))
 

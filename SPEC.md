@@ -1,58 +1,59 @@
-# ApplePhotosDedupe — Architecture & Specification
+# PhotosDedupe — Architecture and Specification
 
 ## 1. Purpose
 
-Apple Photos' built-in Duplicates album uses fixed thresholds, gives no control over perceptual algorithms, misses rotated or cropped exports, and offers no customizable Keep-Rule ranking. **ApplePhotosDedupe** is a native Swift + SwiftUI macOS app (`macOS 15+`, Swift 6) that brings the multi-modal deduplication and deterministic Keep-Rule architecture from **SynDirStat** natively to PhotoKit.
+Apple Photos' built-in Duplicates album uses fixed thresholds, gives no control over perceptual algorithms, frequently misses rotated or cropped exports, and offers no customizable Keep-Rule ranking. **PhotosDedupe** is a native Swift and SwiftUI macOS app (`macOS 15+`, Swift 6) that brings multi-tier perceptual deduplication and deterministic Keep-Rule ranking natively to PhotoKit and local folders.
 
-Instead of deleting assets directly without visual confirmation, ApplePhotosDedupe stages non-keeper duplicate candidates into a dedicated **"Review Duplicates"** album inside Apple Photos (and supports optional `PHAssetChangeRequest.deleteAssets` triggering macOS's native confirmation sheet).
+Instead of deleting assets automatically, PhotosDedupe stages non-keeper duplicate candidates into a dedicated **"Review Duplicates"** album inside Apple Photos (or moves confirmed local-folder duplicates to macOS Trash).
 
 ---
 
-## 2. Design & Ecosystem Standards
+## 2. Design and Ecosystem Standards
 
-- **Packaging**: Pure SwiftPM layout (`Package.swift` + `Scripts/package_app.sh` producing `ApplePhotosDedupe.app` with PhotoKit `Info.plist` usage descriptions).
+- **Packaging**: Pure SwiftPM layout (`Package.swift` + `Scripts/package_app.sh` producing `PhotosDedupe.app` with PhotoKit `Info.plist` usage descriptions and `PrivacyInfo.xcprivacy`).
 - **Accent Palette (`milkweed.app` green)**:
   - Light mode: accent `#2d6a4f`, hover `#23533d`, soft tint `rgba(45, 106, 79, 0.11)`, on-accent ink `#ffffff`.
   - Dark mode: accent `#74c69d`, hover `#8fd4b2`, soft tint `rgba(116, 198, 157, 0.14)`, on-accent ink `#0c1f17`.
-- **Plain Copy**: Short, clear UI labels without filler or buzzwords.
+- **Plain Copy**: Short, direct UI labels without filler or buzzwords.
 
 ---
 
-## 3. Detection Tiers & Algorithms
+## 3. Detection Tiers and Algorithms
 
-### Tier 1: Exact Asset Resources (`jdupes` / `fclones` style)
-- Group `PHAsset` items by primary `PHAssetResource` byte size (`unsignedLongLongValue` via KVC/resource metadata).
-- Stream 4 KB head + 4 KB tail digest, followed by full `SHA-256` (`CryptoKit`) on size/partial collisions via `PHAssetResourceManager.requestData`.
+### Tier 1: Byte-Exact Verification
+- **Local Folders**: Groups regular files (skipping symlinks and out-of-tree targets) by exact byte count, computes `4 KB` head and `4 KB` tail `SHA-256` slices on size collisions, and streams full `64 KB`-chunked `CryptoKit.SHA256` only when partial digests collide.
+- **Apple Photos**: Runs bounded parallel PhotoKit thumbnail analysis first, then streams public `PHAssetResourceManager.requestData` on candidate duplicate clusters to compute exact byte counts and `SHA-256` digests without private KVC calls.
 
-### Tier 2: Perceptual Image Similarity & Defect Guard (`Czkawka`, `digiKam`, `imagededup`, `difPy`)
-- Request normalized `CGImage` thumbnails (`512x512` `PHImageRequestOptions` with `.highQualityFormat`, local-only vs iCloud download toggle) and flag decode/truncation failures so corrupt assets are never elected keeper.
+### Tier 2: Perceptual Image Similarity and Decode Guard
+- Decodes EXIF-oriented `512x512` thumbnails (`kCGImageSourceCreateThumbnailFromImageAlways` / PhotoKit `.highQualityFormat`), distinguishes uncached iCloud-only items from corrupt payloads, and refuses to elect corrupt files or poison the SQLite cache.
 - Selectable modes:
-  1. **`pHash` (`64`-bit or `256`-bit 2D-DCT)** via `Accelerate` (`vDSP`) — default general-purpose matcher across JPEG/HEIC recompression and resizes.
-  2. **`dHash` (Gradient)** — fast horizontal/vertical luminance gradient hash.
-  3. **`wHash` (Haar Wavelet)** — multiresolution 2D Haar wavelet signature (`digiKam` style).
-  4. **`Vision FeaturePrint`** — `VNGenerateImageFeaturePrintRequest` (`VNFeaturePrintObservation.computeDistance`) for semantic/cropped/rotated variants.
-- Optional dihedral 90°/180°/270° rotation invariance and BK-Tree / bit-sliced Hamming lookup so similarity slider changes (`85%..100%`) re-cluster cached hashes instantaneously.
+  1. **`pHash` (`64`-bit 2D-DCT)** via `Accelerate` (`vDSP`) over `64` pure AC coefficients (excluding DC `[0,0]` for uniform brightness invariance).
+  2. **`dHash` (Gradient)** — `64`-bit horizontal luminance gradient hash using uniform fractional box integration.
+  3. **`wHash` (Haar Wavelet)** — `64`-bit two-level 2D Haar wavelet signature.
+  4. **`Apple Vision`** — four-orientation (`0°`, `90°`, `180°`, `270°`) L2-normalized `VNGenerateImageFeaturePrintRequest` cosine similarity via `vDSP_dotpr`, backfilled on demand if selected after a fast `pHash` scan.
+- Symmetric dihedral `90°/180°/270°` rotation matching and metric BK-Tree lookup paired with star-pivot medoid partitioning (preventing single-linkage burst-chain drift) and off-main-thread slider re-clustering (`85%..100%`).
 
-### Tier 3: Video & Live Photo Similarity (`VDF` / `Czkawka`)
-- Duration tolerance pre-filter (`PHAsset.duration`).
-- `AVAssetImageGenerator` (`VideoToolbox` hardware decode) keyframe sampling with `cutEnds` intro/outro trimming -> multi-frame `pHash` / 3D-DCT temporal signature.
+### Tier 3: Video and Live Photo Similarity
+- Duration tolerance pre-filter (`max(1.5s, 8% of clip duration)`).
+- `AVAssetImageGenerator` (`VideoToolbox` hardware decode) keyframe sampling at `15%`, `50%`, and `85%` of clip duration with whole-clip four-orientation `64`-bit `pHash` comparison.
 
 ---
 
-## 4. Deterministic Keep-Rule Engine & Safety Invariants
+## 4. Deterministic Keep-Rule Engine and Safety Invariants
 
 Within every duplicate group, assets are ranked by a deterministic tuple (`KeepPolicy`):
-1. **Protected Locks**: `asset.isFavorite == true` or membership in user-designated Protected Albums (`lockedKeeper = true`).
-2. **Decode Health & Format Fidelity**: Intact decode; RAW / RAW+JPEG / ProRAW / lossless PNG > HEIC > JPEG; Live Photo paired video preserved over flattened still.
-3. **Resolution & Bitrate**: `pixelWidth * pixelHeight`, then resource byte size.
-4. **Metadata Completeness & Timestamp**: Presence of GPS `location` and EXIF `creationDate`, ordered by `oldest` (default) or `newest`.
+1. **Decode Health**: Intact, readable media always ranks ahead of corrupt files; corrupt items can never be elected keeper.
+2. **Protected Locks**: `asset.isFavorite == true` (when *Never stage Favorites* is enabled) or membership in user-designated Protected Albums.
+3. **Format Fidelity and Live Photo Pairing**: `RAW / ProRAW > PNG / TIFF > HEIC / AVIF > JPEG / WebP`, and paired Live Photos ahead of flattened stills.
+4. **Resolution and Bitrate**: `pixelWidth * pixelHeight`, followed by byte size.
+5. **Metadata Completeness and Timestamp**: Presence of GPS `location` and capture `creationDate`, ordered by `oldest` (default) or `newest`.
 
-**Hard Safety Invariant**: At least **one** valid, uncorrupted asset in every duplicate group MUST remain unselected as the keeper.
+**Hard Safety Invariant**: At least **one** valid, uncorrupted asset in every duplicate group always remains unselected as the keeper. Users can also skip individual candidates in `3+` item groups to keep multiple shots.
 
 ---
 
 ## 5. Apple Photos `"Review Duplicates"` Album Workflow
 
-- `PhotoAlbumStager` looks up a top-level user album titled `"Review Duplicates"` (or creates it via `PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: "Review Duplicates")`).
-- Executing **Stage to "Review Duplicates"** adds only the non-keeper duplicate candidates (excluding any asset already present in that album) in batched `PHPhotoLibrary.shared().performChanges` transactions.
-- Side-by-side Loupe UI lets the user inspect keeper vs. candidate with synchronized zoom, resolution/format/EXIF badges, and one-click keeper swap before staging.
+- `PhotoAlbumStager` finds or creates a top-level user album titled `"Review Duplicates"`.
+- Executing **Stage to "Review Duplicates"** adds only unstaged, non-excluded, non-keeper duplicate candidates (deduplicated against existing album members) in `500`-item `PHPhotoLibrary.shared().performChanges` batches.
+- Synchronized Side-by-Side Loupe sheet renders full uncropped frames (`scaledToFit`) with candidate stepping (`Prev` / `Next`), `1.0x..4.0x` slider and trackpad pinch zoom, synchronized panning, container badges (`RAW`, `PNG`, `HEIC`, `JPEG`, `WebP`, `MOV`, `MP4`), and one-click keeper swap.
