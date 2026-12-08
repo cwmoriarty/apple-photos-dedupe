@@ -26,7 +26,7 @@ Or install manually from the disk image:
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
 
-## Why PhotosDedupe Beats Apple Photos' Built-In Duplicates
+## Advantages over Apple Photos Duplicate Detection
 
 Apple Photos includes a basic *Duplicates* album, yet it operates on an opaque background schedule with fixed internal rules. PhotosDedupe gives you direct control over every stage of detection, inspection, and keeper selection:
 
@@ -87,8 +87,8 @@ At least one intact, readable file in every duplicate group always stays untouch
 
 1. **Decode health**: Corrupt or unreadable files are flagged and never chosen as keeper.
 2. **Protected locks**: Favorites and photos inside any user-selected **Protected Albums** stay locked and are never staged.
-3. **Format fidelity and Live Photos**: Lossless and camera originals win first (`RAW > PNG/TIFF > HEIC > JPEG/WebP`), and paired Live Photos win over flattened stills.
-4. **Resolution and file size**: Higher pixel count (`width × height`) wins next, followed by larger byte size.
+3. **Format fidelity and Live Photos**: Lossless and camera originals rank first (`RAW > PNG/TIFF > HEIC > JPEG/WebP`), and paired Live Photos rank ahead of flattened stills.
+4. **Resolution and file size**: Higher pixel count (`width × height`) ranks next, followed by larger byte size.
 5. **Metadata and capture date**: Presence of GPS coordinates, then original capture timestamp (`Oldest` by default, or `Newest`).
 
 You can override the chosen keeper in any group with one click (**Set as Keeper**) or click **Skip** on individual candidates to keep multiple copies.
