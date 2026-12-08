@@ -1,6 +1,6 @@
-# PhotosDedupe
+# apple-photos-dedupe
 
-PhotosDedupe is a native macOS app (`macOS 15+`) that finds exact and near-duplicate photos, Live Photos, and videos inside Apple Photos or local folders. It keeps the highest-fidelity copy in each group and adds redundant copies to a **Review Duplicates** album in Apple Photos so nothing is deleted automatically.
+pple-photos-dedupe is a native macOS app (`macOS 15+`) that finds exact and near-exact duplicate photos, Live Photos, and videos inside Apple Photos or local folders. It keeps the highest-fidelity copy in each group and adds redundant copies to a **Review Duplicates** album.
 
 - **Website**: https://cwmoriarty.com/apple-photos-dedupe/
 - **Privacy Policy**: https://cwmoriarty.com/apple-photos-dedupe/privacy.html
@@ -25,15 +25,6 @@ Or install manually from the disk image:
 4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
-
-## Technical Advantages
-
-- **Stratified $O(1)$ I/O filtering before full reads**: Local files are bucketed by byte length from filesystem metadata first; size collisions read only `8 KB` (`4 KB` head and `4 KB` tail slices) before streaming full $O(B)$ `64 KB`-chunked `SHA-256`, keeping memory usage constant even on multi-gigabyte video files.
-- **Complementary frequency, gradient, wavelet, and neural representations**: Pairs `64`-bit integer perceptual digests (`pHash`, `dHash`, `wHash` evaluated in $O(1)$ via bitwise `XOR` and hardware `popcount`) with L2-normalized `Apple Vision` embedding vectors evaluated via SIMD dot products (`vDSP_dotpr`).
-- **Exact $C_4$ rotation symmetry**: Every image and video keyframe signature is pre-computed across the cyclic rotation group $\{0^\circ, 90^\circ, 180^\circ, 270^\circ\}$ and evaluated symmetrically so scan order never changes similarity scores.
-- **Metric-tree pruning without single-linkage drift**: A Burkhard-Keller tree (BK-tree) prunes Hamming range queries via the triangle inequality during live threshold adjustments, while **star-pivot graph partitioning** avoids the transitive chaining defect of naive `Union-Find` connected components on photo bursts.
-- **Decode-verified total-order keeper selection**: Primary image streams must decode cleanly before ranking, and keeper election evaluates a strict total-order tuple so parallel thread completion order cannot change which file is kept.
-- **Bounded concurrency and amortized $O(1)$ rescans**: A sliding-window task pool caps concurrent media decodes to $\min(8, \text{CPU cores})$, UI bitmaps live in a size-bounded `256 MB` `NSCache`, and reused SQLite WAL prepared statements persist signatures across runs without caching transient errors.
 
 ## How the Algorithm Works
 
