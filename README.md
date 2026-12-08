@@ -1,6 +1,6 @@
 # apple-photos-dedupe
 
-pple-photos-dedupe is a native macOS app (`macOS 15+`) that finds exact and near-exact duplicate photos, Live Photos, and videos inside Apple Photos or local folders. It keeps the highest-fidelity copy in each group and adds redundant copies to a **Review Duplicates** album.
+apple-photos-dedupe is a native macOS app (`macOS 15+`) that finds exact and near-exact duplicate photos, Live Photos, and videos inside Apple Photos or local folders. It keeps the highest-fidelity copy in each group and adds redundant copies to a **Review Duplicates** album.
 
 - **Website**: https://cwmoriarty.com/apple-photos-dedupe/
 - **Privacy Policy**: https://cwmoriarty.com/apple-photos-dedupe/privacy.html
