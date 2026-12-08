@@ -26,72 +26,120 @@ Or install manually from the disk image:
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
 
-## Advantages over Apple Photos Duplicate Detection
+## Technical Advantages
 
-Apple Photos includes a basic *Duplicates* album, yet it operates on an opaque background schedule with fixed internal rules. PhotosDedupe gives you direct control over every stage of detection, inspection, and keeper selection:
+- **Stratified $O(1)$ I/O filtering before full reads**: Local files are bucketed by byte length from filesystem metadata first; size collisions read only `8 KB` (`4 KB` head and `4 KB` tail slices) before streaming full $O(B)$ `64 KB`-chunked `SHA-256`, keeping memory usage constant even on multi-gigabyte video files.
+- **Complementary frequency, gradient, wavelet, and neural representations**: Pairs `64`-bit integer perceptual digests (`pHash`, `dHash`, `wHash` evaluated in $O(1)$ via bitwise `XOR` and hardware `popcount`) with L2-normalized `Apple Vision` embedding vectors evaluated via SIMD dot products (`vDSP_dotpr`).
+- **Exact $C_4$ rotation symmetry**: Every image and video keyframe signature is pre-computed across the cyclic rotation group $\{0^\circ, 90^\circ, 180^\circ, 270^\circ\}$ and evaluated symmetrically so scan order never changes similarity scores.
+- **Metric-tree pruning without single-linkage drift**: A Burkhard-Keller tree (BK-tree) prunes Hamming range queries via the triangle inequality during live threshold adjustments, while **star-pivot graph partitioning** avoids the transitive chaining defect of naive `Union-Find` connected components on photo bursts.
+- **Decode-verified total-order keeper selection**: Primary image streams must decode cleanly before ranking, and keeper election evaluates a strict total-order tuple so parallel thread completion order cannot change which file is kept.
+- **Bounded concurrency and amortized $O(1)$ rescans**: A sliding-window task pool caps concurrent media decodes to $\min(8, \text{CPU cores})$, UI bitmaps live in a size-bounded `256 MB` `NSCache`, and reused SQLite WAL prepared statements persist signatures across runs without caching transient errors.
 
-| Capability | Apple Photos Built-In Duplicates | PhotosDedupe |
-| :--- | :--- | :--- |
-| **When scans run** | Background-only indexing while idle; no manual start button | Immediate on-demand multi-core scan with live progress |
-| **Supported sources** | System Photos library only | Apple Photos library and any local folder on disk |
-| **Algorithms and threshold** | Fixed internal cutoff; misses many chat re-saves and resizes | Four selectable algorithms (`pHash`, `dHash`, `wHash`, `Apple Vision`) with a live `85%` to `100%` similarity slider |
-| **Rotated copies** | Frequently misses `90°`, `180°`, or `270°` saves when EXIF orientation tags are stripped | Symmetric four-orientation (`0°`, `90°`, `180°`, `270°`) matching across all image modes, Apple Vision, and videos |
-| **Burst-shot safety** | Can group similar consecutive shots without clear similarity visibility | Star-pivot clustering requires every item to meet the threshold directly against the group anchor, preventing burst chains |
-| **Corrupt file protection** | Can merge onto a truncated or damaged file if its metadata looks newer | Verifies primary image decode health first; corrupt files are flagged and can never be chosen as keeper |
-| **Keeper selection rules** | Hidden *Merge* heuristic with no protected albums | Explicit priority (`Favorites / Protected Albums -> RAW > PNG/TIFF > HEIC > JPEG/WebP -> Live Photo -> resolution -> byte size -> GPS and date`) |
-| **Partial group control** | All-or-nothing merge per row | One-click **Set as Keeper** swap plus per-photo **Skip** to keep multiple shots in a `3+` item group |
-| **Visual verification** | Small thumbnails without synchronized zoom | Side-by-Side Loupe with `1x` to `4x` synchronized slider and trackpad pinch zoom, pan, and candidate stepping |
-| **Deletion safety** | *Merge* moves non-keepers straight to *Recently Deleted* in one step | Stages non-keepers into a standard **Review Duplicates** album so nothing is removed until you delete it yourself |
-| **iCloud bandwidth control** | Managed automatically by `photolibraryd` | **Allow iCloud downloads** is off by default so *Optimize Mac Storage* libraries stay in iCloud unless you opt in |
+## How the Algorithm Works
 
-## How the Detection Algorithm Works
+The engine processes $N$ media items through three progressive tiers—exact cryptographic digests, `64`-bit / vector perceptual similarity, and temporal video keyframe matching—followed by graph partitioning and deterministic tuple ranking.
 
-PhotosDedupe runs a three-tier local pipeline across a bounded worker pool (`up to 8` CPU cores), backed by a persistent SQLite WAL cache so repeat scans only hash new or modified items.
+### 1. Tier 1: Stratified Exact Hashing (`ExactHasher`)
 
-### Tier 1: Byte-Exact `SHA-256` Verification
+Cryptographic hashing (`SHA-256`) has zero false positives in practice, yet reading every byte of $N$ large media files costs $O\!\left(\sum_{i=1}^N B_i\right)$ disk I/O, and any single re-saved EXIF tag or recompression changes the digest completely.
 
-- **Local Folders**: Regular files (excluding symbolic links) are grouped by exact byte count first. Only files with colliding byte sizes read `4 KB` head and `4 KB` tail slices, and full `64 KB`-chunked `CryptoKit` `SHA-256` streaming runs only when both byte size and head/tail slices collide.
-- **Apple Photos**: After perceptual clustering narrows the library down to candidate duplicate groups, `PHAssetResourceManager` streams primary asset bytes on those candidates to compute exact byte sizes and confirm byte-identical `SHA-256` matches using public PhotoKit APIs.
+To minimize disk reads on local folders, Tier 1 applies a three-stage filter:
 
-### Tier 2: Perceptual Image Hashing and Apple Vision
+1. **Size bucketing ($O(N)$ metadata)**: Group files by exact byte length $B_i$. Any file in a singleton bucket ($|\text{bucket}| = 1$) cannot have a byte-identical duplicate and skips Tier 1 I/O entirely.
+2. **Boundary slice digest ($O(1)$ I/O per collision)**: For buckets with $\ge 2$ files, seek and hash `[file_length || first 4 KB || last 4 KB]`. Distinct photos or videos that happen to share the same byte count almost always diverge in container headers or trailing blocks.
+3. **Constant-memory streaming `SHA-256` ($O(B_i)$ I/O, $O(1)$ RAM)**: Only files colliding on both byte count and boundary digest stream through `CryptoKit.SHA256` in `64 KB` buffers. In Apple Photos mode (where PhotoKit has no random-access `seek` API), primary `PHAssetResource` streams run only on candidate clusters already narrowed down by Tier 2/3 perceptual matching.
 
-Each readable photo is decoded to an EXIF-oriented `512 × 512` bitmap via `ImageIO` (`kCGImageSourceCreateThumbnailFromImageAlways`) or PhotoKit (`.highQualityFormat`). A `32 × 32` grayscale luminance grid is rasterized and rotated into all four dihedral orientations (`0°`, `90°`, `180°`, `270°`) so sideways exports match without re-decoding disk files.
+### 2. Tier 2: Perceptual Image Hashing and Embeddings (`PerceptualHasher`)
 
-You can switch between four matchers at any time:
+To catch duplicates across lossy codecs (`RAW` $\to$ `HEIC` $\to$ `JPEG`), downscaling, brightness shifts, and `90°` rotations, Tier 2 maps pixel content into a compact metric space where visually similar images have small distance.
 
-1. **`pHash` (`64`-bit 2D-DCT via Accelerate `vDSP`)**: Computes a `32 × 32` Type-II 2D Discrete Cosine Transform using `vDSP_mmul` matrix multiplication and extracts `64` low-frequency AC coefficients (excluding the `[0, 0]` DC average brightness term). Bits are quantized against the AC median, making the hash invariant to uniform exposure shifts, HEIC-to-JPEG recompression, and downscaling.
-2. **`dHash` (`64`-bit Luminance Gradient)**: Integrates the `32 × 32` grid onto `9 × 8` equal-area fractional cells and compares adjacent horizontal intensities with a `0.25`-level deadzone to suppress floating-point rounding noise across flat skies and backgrounds.
-3. **`wHash` (`64`-bit 2D Haar Wavelet)**: Applies two levels of 2D Haar wavelet decomposition (`32 × 32 -> 16 × 16 -> 8 × 8` `LL` approximation subband) and quantizes the `64` subband coefficients against their median to capture multi-scale layout and local contrast.
-4. **`Apple Vision` (`VNGenerateImageFeaturePrintRequest`)**: Extracts four-orientation (`0°`, `90°`, `180°`, `270°`) neural feature print vectors on Apple Silicon / Neural Engine, L2-normalizes each float vector once, and computes cosine similarity via `vDSP_dotpr`. Catches cropped, bordered, or aspect-trimmed saves that shift pixel grids; if you start with a fast `pHash` scan and switch to `Apple Vision`, missing feature prints backfill automatically.
+#### Preprocessing and $C_4$ Dihedral Grids
 
-### Metric BK-Tree Lookup and Star-Pivot Burst Protection
+Each file is decoded via `ImageIO` (`kCGImageSourceCreateThumbnailFromImageAlways`) or PhotoKit (`.highQualityFormat`) to a bounded `512 × 512` bitmap with EXIF orientation transforms applied (swapping width and height for EXIF orientations `5..8`). The image is resampled onto a `32 × 32` grayscale luminance matrix $G^{(0)} \in \mathbb{R}^{32 \times 32}$, and the three `90°` rotations $G^{(90)}, G^{(180)}, G^{(270)}$ are generated directly in memory by index permutation:
 
-- **Instant threshold changes**: `64`-bit hashes are indexed in a metric BK-tree using Hamming distance bounds (`triangle inequality` pruning), running off the main thread so dragging the similarity slider (`85%` to `100%`) re-clusters thousands of cached signatures without freezing the UI or re-reading photos.
-- **No transitive burst chaining**: Plain single-linkage (`Union-Find`) clustering can chain a `15`-photo burst or pan (`A ~ B`, `B ~ C`, ..., `N ~ O`) into a single group even when `A` and `O` look nothing alike. PhotosDedupe partitions connected components using **star-pivot medoid selection**: the highest-degree anchor is chosen first, and only items whose direct similarity to that anchor meets your threshold join the group.
+$$G^{(90)}_{c, \, 31 - r} = G^{(0)}_{r, c}, \qquad G^{(180)}_{31 - r, \, 31 - c} = G^{(0)}_{r, c}, \qquad G^{(270)}_{31 - c, \, r} = G^{(0)}_{r, c}$$
 
-### Tier 3: Hardware Video Keyframes and Live Photos
+#### Four Selectable Encoders
 
-- **Duration pre-filter**: Video pairs whose durations differ by more than `max(1.5s, 8% of clip duration)` are skipped immediately before frame comparison.
-- **Keyframe sequence hashing**: `AVAssetImageGenerator` (`VideoToolbox` hardware decode) samples orientation-normalized frames at `15%`, `50%`, and `85%` of clip duration (avoiding `0.0s` black fade-in frames) and compares whole-clip four-orientation `64`-bit `pHash` sequences across resolutions and codecs (`.mov`, `.mp4`, `.m4v`).
-- **Live Photo preservation**: Paired Live Photos (`photoLive` / `.pairedVideo`) outrank flattened still exports of the same shot.
+1. **`pHash` (`64`-bit 2D Type-II Discrete Cosine Transform)**:
+   Computes the separable 2D-DCT on $G \in \mathbb{R}^{32 \times 32}$ via two `Accelerate` `vDSP_mmul` matrix multiplications using a precomputed orthonormal cosine basis $B \in \mathbb{R}^{32 \times 32}$:
 
-### Incremental SQLite WAL Cache
+   $$C = B \, G \, B^{\mathsf{T}}, \qquad B_{u, x} = \alpha_u \cos\!\left(\frac{\pi (2x + 1) u}{64}\right)$$
 
-- Signatures, pixel dimensions, video durations, and `SHA-256` digests are stored in a local SQLite WAL database (`hash_cache_v1.sqlite`) using reused prepared statements and batched `BEGIN IMMEDIATE` transactions.
-- Entries invalidate automatically whenever an item's `modificationDate` or byte count changes.
-- Corrupt files and skipped iCloud-only assets are never written to the cache, so turning on **Allow iCloud downloads** later cleanly scans previously skipped cloud items.
+   Lossy JPEG/HEIC compression discards high spatial frequencies (large $u, v$) while preserving low frequencies near the top-left `8 × 8` submatrix. Coefficient $C_{0,0}$ (the DC average luminance) is deliberately excluded and replaced by $C_{0,8}$, yielding `64` zero-mean AC coefficients $\{c_0, \dots, c_{63}\}$. Setting bit $k = 1$ iff $c_k > \mathrm{median}(c)$ makes the resulting `UInt64` invariant to any positive affine brightness shift $G' = aG + b$ ($a > 0$), because adding $b$ alters only $C_{0,0}$ and multiplying by $a$ scales all AC terms and their median equally.
 
-## How Keep Rules Work
+2. **`dHash` (`64`-bit Spatial Luminance Gradient)**:
+   Integrates $G$ onto a `9 × 8` grid of equal-area cells (`32/9 × 4` pixels each) using exact fractional pixel-overlap weights, then encodes horizontal derivatives across each row (`8` differences $\times$ `8` rows $= 64$ bits):
 
-At least one intact, readable file in every duplicate group always stays untouched as the **Keeper**. Ties break in this fixed order:
+   $$\mathrm{bit}_{r, c} = \mathbb{I}\!\left(\bar{I}_{r, c} - \bar{I}_{r, c+1} > 0.25\right)$$
 
-1. **Decode health**: Corrupt or unreadable files are flagged and never chosen as keeper.
-2. **Protected locks**: Favorites and photos inside any user-selected **Protected Albums** stay locked and are never staged.
-3. **Format fidelity and Live Photos**: Lossless and camera originals rank first (`RAW > PNG/TIFF > HEIC > JPEG/WebP`), and paired Live Photos rank ahead of flattened stills.
-4. **Resolution and file size**: Higher pixel count (`width × height`) ranks next, followed by larger byte size.
-5. **Metadata and capture date**: Presence of GPS coordinates, then original capture timestamp (`Oldest` by default, or `Newest`).
+   The `0.25` intensity deadzone prevents `1e-5` IEEE-754 floating-point division rounding errors from generating random `1` bits across flat regions (such as uniform sky).
 
-You can override the chosen keeper in any group with one click (**Set as Keeper**) or click **Skip** on individual candidates to keep multiple copies.
+3. **`wHash` (`64`-bit Two-Level 2D Haar Wavelet)**:
+   Applies two separable `2 × 2` Haar low-pass decomposition steps (`32 × 32` $\to$ `16 × 16` $\to$ `8 × 8` $LL$ approximation subband) and quantizes the `64` coefficients against their median. Unlike pure DCT basis functions (which span the entire `32 × 32` domain), Haar wavelets retain spatial locality alongside coarse scale structure.
+
+4. **`Apple Vision` (L2-Normalized Neural Feature Prints)**:
+   Runs `VNGenerateImageFeaturePrintRequest` across `.up`, `.right`, `.down`, and `.left` orientations to extract high-dimensional scene embeddings $v \in \mathbb{R}^d$, normalizing each vector to unit Euclidean length $\hat{v} = v / \|v\|_2$ once at index time. Cosine similarity between two embeddings reduces to a single hardware-vectorized inner product (`vDSP_dotpr`):
+
+   $$\cos(\theta) = \frac{u \cdot v}{\|u\|_2 \, \|v\|_2} = \hat{u} \cdot \hat{v}$$
+
+   Because learned convolutional/transformer feature maps pool semantic regions rather than fixed `32 × 32` grid cells, `Apple Vision` tolerates edge cropping and aspect-ratio framing that shift spatial hashes.
+
+#### Symmetric Rotational Distance
+
+For `64`-bit hashes, Hamming distance between two digests $x, y \in \{0,1\}^{64}$ compiles to one `XOR` and one `CNT` / `POPCNT` CPU instruction (`(x ^ y).nonzeroBitCount`). Because lossy compression interacts slightly differently before vs. after discrete rotation, rotational distance is symmetrized across both arguments so $s(A, B) = s(B, A)$ holds identically:
+
+$$d_{\mathrm{sym}}(A, B) = \min\!\left(\min_{r \in C_4} \mathrm{popcount}\!\left(h_A^{(0)} \oplus h_B^{(r)}\right), \; \min_{r \in C_4} \mathrm{popcount}\!\left(h_B^{(0)} \oplus h_A^{(r)}\right)\right)$$
+
+$$s(A, B) = \mathrm{round}\!\left(\frac{64 - d_{\mathrm{sym}}(A, B)}{64} \times 100\right)$$
+
+### 3. Metric BK-Tree Indexing and Star-Pivot Partitioning (`BKTreeClusterer`)
+
+Once $N$ items are hashed, grouping them requires two choices: how to find pairs within Hamming radius $r$ without $O(N^2)$ comparisons on every UI slider drag, and how to turn pairwise edges into clusters without collapsing continuous photo bursts.
+
+#### BK-Tree Triangle-Inequality Pruning
+
+Hamming distance on `{0, 1}^64` is a metric: it is non-negative, symmetric, zero iff $x = y$, and obeys the triangle inequality $d(x, z) \le d(x, y) + d(y, z)$. A **BK-tree** stores canonical `0°` hashes at nodes where each child edge is labeled by its exact integer Hamming distance $w \in \{1, \dots, 64\}$ to the parent.
+
+When querying a hash $q$ with maximum allowed bit distance $r$, if the current node $u$ has distance $d = d(q, u)$, any descendant $z$ in a subtree at edge weight $w = d(u, \text{child})$ satisfies $|d - w| \le d(q, z)$ by the reverse triangle inequality. The search therefore prunes every child branch outside the closed interval:
+
+$$w \in [\max(0, \, d - r), \; d + r]$$
+
+For tight duplicate thresholds ($88\%\text{–}100\%$, i.e., $r \le 7$ bits out of `64`), only a small fraction of tree branches are visited, enabling live off-main-thread re-clustering as you drag the similarity slider.
+
+#### Star-Pivot Graph Partitioning vs. Single-Linkage `Union-Find`
+
+A common bug in duplicate finders is clustering the threshold graph $G_\tau = (V, E_\tau)$ using connected components (`Disjoint-Set` / `Union-Find`). Connected components compute the **transitive closure** of similarity: in a panning or burst sequence $P_0, P_1, \dots, P_k$ where each adjacent pair differs by $5$ bits ($92\%$ similar) while $P_0$ and $P_k$ differ by $28$ bits ($56\%$ similar), `Union-Find` merges all $k + 1$ distinct shots into one giant cluster and stages $k$ of them as duplicates.
+
+PhotosDedupe prevents transitive drift by partitioning each connected component of size $\ge 3$ into **star subgraphs**:
+
+1. Among unassigned vertices in the component, select the medoid/hub vertex $p^*$ with maximum unassigned degree $\deg(p^*)$ (tie-broken by highest sum of incident edge similarities $\sum_{v} s(p^*, v)$).
+2. Form a cluster containing $p^*$ and only those unassigned neighbors $v$ with a direct edge $(p^*, v) \in E_\tau$ (so $s(p^*, v) \ge \tau$ for every member), recording the cluster similarity as $\min_{v} s(p^*, v)$.
+3. Mark those vertices assigned and repeat on any remaining unassigned vertices in the component until fewer than two remain.
+
+Every non-pivot item in a cluster is guaranteed to be within the threshold directly of the cluster's anchor, bounding the maximum pairwise Hamming diameter of any cluster to at most $2r$ instead of $k \cdot r$.
+
+### 4. Tier 3: Temporal Video Keyframes (`VideoKeyframeHasher`)
+
+Decoding entire video streams in software is prohibitively expensive. Tier 3 exploits container metadata and `VideoToolbox` hardware decode:
+
+1. **Duration tolerance pre-filter**: Pairs $(A, B)$ are rejected in $O(1)$ time unless $|T_A - T_B| \le \max(1.5\text{ s}, \, 0.08 \max(T_A, T_B))$.
+2. **Normalized keyframe sampling**: `AVAssetImageGenerator` extracts orientation-corrected `512 px` frames at $t \in \{0.15T, \, 0.50T, \, 0.85T\}$ (deliberately avoiding $t = 0$, which is often a black fade-in frame) and computes all four dihedral `64`-bit `pHash` values per frame.
+3. **Whole-clip rotational alignment**: Similarity averages bit agreement across all `192` bits (`3 × 64`) while enforcing a **single consistent rotation** $r \in C_4$ across all three timestamps so frame 1 at `90°` cannot spuriously combine with frame 2 at `270°`.
+
+### 5. Deterministic Total-Order Keeper Election (`KeepPolicy`)
+
+Given a duplicate cluster $S$ ($|S| \ge 2$), selecting the single **Keeper** reduces to finding the maximum element under a strict total order (`selectDuplicatesToStage`), evaluated as a lexicographic comparator tuple:
+
+$$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text{fidelity}, \; x.\text{mediaKind}, \; x.\text{pixels}, \; x.\text{bytes}, \; x.\text{hasGPS}, \; \pm x.\text{timestamp}, \; -x.\text{id}\bigr)$$
+
+- **Decode safety invariant**: Because $\neg x.\text{corrupt}$ is the highest-order bit and clusters containing zero readable assets abort staging (`keeperID == nil`), a damaged or truncated file can never displace an intact copy, and at least one readable file always remains unstaged.
+- **Format fidelity hierarchy**: `RAW / ProRAW (4) > PNG / TIFF / BMP (3) > HEIC / AVIF (2) > JPEG / WebP / Lossy Video (1)`, followed by `Live Photo > Video > Still Photo`, pixel count ($W \times H$), byte size, GPS presence, capture timestamp (`Oldest` or `Newest`), and deterministic lexical `id` tie-breaking.
+
+### 6. Systems Concurrency and SQLite WAL Persistence
+
+- **Bounded sliding-window task pool**: `PhotoLibraryScanner` launches at most $W = \min(8, \text{activeProcessorCount})$ concurrent child tasks in a structured `withThrowingTaskGroup`, enqueuing index $i + W$ only as task $i$ finishes. Peak decode memory scales as $O(W)$ rather than $O(N)$, and UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
+- **SQLite Write-Ahead Logging (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) with pre-compiled `sqlite3_stmt` handles (`sqlite3_reset` + `sqlite3_clear_bindings`) and `250`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache lookups validate `(asset_id, mod_timestamp, byte_size)` and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
 
 ## Privacy and Security
 
