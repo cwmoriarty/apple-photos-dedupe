@@ -117,13 +117,11 @@ struct MainWorkspaceView: View {
             Text("At least one keeper file in every duplicate group stays untouched in its folder. Moved files can be restored from macOS Trash.")
         }
         .sheet(item: $loupeCandidate) { candidate in
-            if let group = viewModel.selectedGroup,
-               let keeper = group.assets.first(where: { $0.id == viewModel.activeKeeperID(for: group) })
-            {
+            if let group = viewModel.selectedGroup {
                 LoupeComparisonSheet(
                     viewModel: viewModel,
-                    group: group,
-                    keeper: keeper,
+                    groupID: group.id,
+                    fallbackGroup: group,
                     initialCandidate: candidate
                 )
             }
@@ -914,8 +912,8 @@ struct AssetThumbnailView: View {
 
 struct LoupeComparisonSheet: View {
     let viewModel: ScanViewModel
-    let group: DuplicateGroup
-    let keeper: CandidateAsset
+    let groupID: String
+    let fallbackGroup: DuplicateGroup
     let initialCandidate: CandidateAsset
 
     @Environment(\.dismiss) private var dismiss
@@ -927,15 +925,24 @@ struct LoupeComparisonSheet: View {
 
     init(
         viewModel: ScanViewModel,
-        group: DuplicateGroup,
-        keeper: CandidateAsset,
+        groupID: String,
+        fallbackGroup: DuplicateGroup,
         initialCandidate: CandidateAsset
     ) {
         self.viewModel = viewModel
-        self.group = group
-        self.keeper = keeper
+        self.groupID = groupID
+        self.fallbackGroup = fallbackGroup
         self.initialCandidate = initialCandidate
         self._activeCandidateID = State(initialValue: initialCandidate.id)
+    }
+
+    private var group: DuplicateGroup {
+        viewModel.groups.first(where: { $0.id == groupID }) ?? fallbackGroup
+    }
+
+    private var keeper: CandidateAsset {
+        let kID = viewModel.activeKeeperID(for: group)
+        return group.assets.first(where: { $0.id == kID }) ?? group.assets[0]
     }
 
     private var candidates: [CandidateAsset] {
@@ -943,7 +950,7 @@ struct LoupeComparisonSheet: View {
     }
 
     private var activeCandidate: CandidateAsset {
-        candidates.first(where: { $0.id == activeCandidateID }) ?? initialCandidate
+        candidates.first(where: { $0.id == activeCandidateID }) ?? candidates.first ?? initialCandidate
     }
 
     private var activeCandidateIndex: Int {

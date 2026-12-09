@@ -190,6 +190,95 @@ public actor HashCacheStore {
             throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(handle)))
         }
         self.upsertStmt = uStmt
+
+        if databaseURL == nil {
+            let supportBase = targetURL.deletingLastPathComponent().deletingLastPathComponent()
+            for legacyFolder in ["PhotosDedupe", "ApplePhotosDedupe"] {
+                let legacyDB = supportBase
+                    .appendingPathComponent(legacyFolder, isDirectory: true)
+                    .appendingPathComponent("hash_cache_v1.sqlite")
+                if FileManager.default.fileExists(atPath: legacyDB.path) {
+                    _ = try? Self.importLegacyDatabase(into: handle, from: legacyDB)
+                }
+            }
+        }
+    }
+
+    /// Safely attaches and merges rows from a legacy WAL/v1.0.0/v1.0.1 SQLite cache into this database,
+    /// preserving any existing rows via `INSERT OR IGNORE` and archiving the imported legacy file once complete.
+    public func importLegacyCacheIfPresent(from legacyDBURL: URL) throws -> Int {
+        try Self.importLegacyDatabase(into: db, from: legacyDBURL)
+    }
+
+    private static func importLegacyDatabase(into db: OpaquePointer?, from legacyDBURL: URL) throws -> Int {
+        guard let db, FileManager.default.fileExists(atPath: legacyDBURL.path) else {
+            return 0
+        }
+
+        var attachStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "ATTACH DATABASE ?1 AS legacy;", -1, &attachStmt, nil) == SQLITE_OK else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        _ = legacyDBURL.path.withCString { cStr in
+            sqlite3_bind_text(attachStmt, 1, cStr, -1, transient)
+        }
+        let attached = (sqlite3_step(attachStmt) == SQLITE_DONE)
+        sqlite3_finalize(attachStmt)
+        guard attached else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+
+        var importedCount = 0
+        do {
+            var cols = Set<String>()
+            var infoStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "PRAGMA legacy.table_info(asset_hashes);", -1, &infoStmt, nil) == SQLITE_OK {
+                while sqlite3_step(infoStmt) == SQLITE_ROW {
+                    if sqlite3_column_type(infoStmt, 1) != SQLITE_NULL,
+                       let ptr = sqlite3_column_text(infoStmt, 1)
+                    {
+                        cols.insert(String(cString: ptr))
+                    }
+                }
+                sqlite3_finalize(infoStmt)
+            }
+
+            if cols.contains("asset_id") {
+                let pwExpr = cols.contains("pixel_width") ? "pixel_width" : "0"
+                let phExpr = cols.contains("pixel_height") ? "pixel_height" : "0"
+                let durExpr = cols.contains("duration") ? "duration" : "0"
+                let fnExpr = cols.contains("filename") ? "filename" : "NULL"
+                let utiExpr = cols.contains("uti") ? "uti" : "NULL"
+                let mergeSQL = """
+                INSERT OR IGNORE INTO main.asset_hashes (
+                    asset_id, mod_timestamp, byte_size, pixel_width, pixel_height, duration, filename, uti, partial_sha256, full_sha256, signature_json
+                )
+                SELECT
+                    asset_id, mod_timestamp, byte_size, \(pwExpr), \(phExpr), \(durExpr), \(fnExpr), \(utiExpr), partial_sha256, full_sha256, signature_json
+                FROM legacy.asset_hashes;
+                """
+                let before = sqlite3_total_changes(db)
+                if sqlite3_exec(db, mergeSQL, nil, nil, nil) != SQLITE_OK {
+                    throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                importedCount = max(0, Int(sqlite3_total_changes(db) - before))
+            }
+        } catch {
+            sqlite3_exec(db, "DETACH DATABASE legacy;", nil, nil, nil)
+            throw error
+        }
+
+        sqlite3_exec(db, "DETACH DATABASE legacy;", nil, nil, nil)
+
+        let archivedURL = legacyDBURL.appendingPathExtension("migrated")
+        try? FileManager.default.removeItem(at: archivedURL)
+        try? FileManager.default.moveItem(at: legacyDBURL, to: archivedURL)
+        for sidecar in ["-wal", "-shm"] {
+            let sidecarURL = URL(fileURLWithPath: legacyDBURL.path + sidecar)
+            try? FileManager.default.removeItem(at: sidecarURL)
+        }
+        return importedCount
     }
 
     deinit {

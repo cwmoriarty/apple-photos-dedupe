@@ -95,7 +95,7 @@ public actor PhotoLibraryScanner {
         let byID = Dictionary(uniqueKeysWithValues: enrichedRecords.map { ($0.asset.id, $0) })
         let indexByID = Dictionary(uniqueKeysWithValues: enrichedRecords.enumerated().map { ($0.element.asset.id, $0.offset) })
         var parent = Array(0..<enrichedRecords.count)
-        var tierByRoot = Array(repeating: MatchTier.perceptualImage, count: enrichedRecords.count)
+        var tierByRoot = Array(repeating: MatchTier.exactSHA256, count: enrichedRecords.count)
         var simByRoot = Array(repeating: 100, count: enrichedRecords.count)
 
         func find(_ x: Int) -> Int {
@@ -886,6 +886,116 @@ public actor PhotoLibraryScanner {
 
     // MARK: - PhotoKit Async Helpers (Public SDK Only)
 
+    public enum PhotoKitCallbackDisposition: Equatable, Sendable {
+        case waitForHighQuality
+        case useImage
+        case skipICloud
+        case failCorrupt
+    }
+
+    /// Evaluates a PhotoKit `requestImage` callback so terminal degraded callbacks (e.g. iCloud-only assets when
+    /// `allowNetworkAccess == false`, cancellations, or errors) never leave a `CheckedContinuation` unresumed.
+    public nonisolated static func evaluatePhotoKitImageCallback(
+        hasImage: Bool,
+        imageWidth: Int,
+        imageHeight: Int,
+        isDegraded: Bool,
+        isCancelled: Bool,
+        hasError: Bool,
+        isInCloud: Bool,
+        allowNetworkAccess: Bool
+    ) -> PhotoKitCallbackDisposition {
+        if isCancelled {
+            return .skipICloud
+        }
+        if !isDegraded {
+            if hasImage {
+                return .useImage
+            }
+            let cloudBlocked = isInCloud || (!allowNetworkAccess && hasError)
+            return cloudBlocked ? .skipICloud : .failCorrupt
+        }
+        let isTerminalDegraded = (isInCloud && !allowNetworkAccess) || hasError || !hasImage
+        if isTerminalDegraded {
+            if hasImage && max(imageWidth, imageHeight) >= 256 {
+                return .useImage
+            }
+            let cloudBlocked = isInCloud || !allowNetworkAccess
+            return cloudBlocked ? .skipICloud : .failCorrupt
+        }
+        return .waitForHighQuality
+    }
+
+    private final class ResourceStreamGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<(byteSize: Int64, sha256: String?), Never>?
+        private var requestID: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
+        private var hasher = SHA256()
+        private var byteCount: Int64 = 0
+        private var cancelled = false
+
+        func attach(_ cont: CheckedContinuation<(byteSize: Int64, sha256: String?), Never>) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            if !alreadyCancelled {
+                continuation = cont
+            }
+            lock.unlock()
+            if alreadyCancelled {
+                cont.resume(returning: (0, nil))
+            }
+        }
+
+        func setRequestID(_ id: PHAssetResourceDataRequestID) {
+            var shouldCancel = false
+            lock.lock()
+            requestID = id
+            shouldCancel = cancelled && id != PHInvalidAssetResourceDataRequestID
+            lock.unlock()
+            if shouldCancel {
+                PHAssetResourceManager.default().cancelDataRequest(id)
+            }
+        }
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            if continuation != nil {
+                byteCount += Int64(chunk.count)
+                hasher.update(data: chunk)
+            }
+            lock.unlock()
+        }
+
+        func complete(error: Error?) {
+            var cont: CheckedContinuation<(byteSize: Int64, sha256: String?), Never>?
+            var result: (Int64, String?) = (0, nil)
+            lock.lock()
+            cont = continuation
+            continuation = nil
+            if cont != nil, error == nil, byteCount > 0 {
+                let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                result = (byteCount, hex)
+            }
+            lock.unlock()
+            cont?.resume(returning: result)
+        }
+
+        func cancel() {
+            var cont: CheckedContinuation<(byteSize: Int64, sha256: String?), Never>?
+            var reqID: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
+            lock.lock()
+            cancelled = true
+            cont = continuation
+            continuation = nil
+            reqID = requestID
+            lock.unlock()
+            if reqID != PHInvalidAssetResourceDataRequestID {
+                PHAssetResourceManager.default().cancelDataRequest(reqID)
+            }
+            cont?.resume(returning: (0, nil))
+        }
+    }
+
     private static func streamPrimaryResourceDigestAndSize(
         for asset: PHAsset,
         allowNetworkAccess: Bool
@@ -897,31 +1007,108 @@ public actor PhotoLibraryScanner {
         let opts = PHAssetResourceRequestOptions()
         opts.isNetworkAccessAllowed = allowNetworkAccess
 
-        return await withCheckedContinuation { continuation in
-            final class HasherBox: @unchecked Sendable {
-                var hasher = SHA256()
-                var byteCount: Int64 = 0
-                var resumed = false
-            }
-            let box = HasherBox()
-            PHAssetResourceManager.default().requestData(
-                for: primary,
-                options: opts,
-                dataReceivedHandler: { chunk in
-                    box.byteCount += Int64(chunk.count)
-                    box.hasher.update(data: chunk)
-                },
-                completionHandler: { error in
-                    guard !box.resumed else { return }
-                    box.resumed = true
-                    if error != nil || box.byteCount == 0 {
-                        continuation.resume(returning: (0, nil))
-                    } else {
-                        let hex = box.hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                        continuation.resume(returning: (box.byteCount, hex))
+        let gate = ResourceStreamGate()
+        let timeoutSeconds: Int = allowNetworkAccess ? 90 : 30
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            gate.cancel()
+        }
+        defer { watchdog.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                let reqID = PHAssetResourceManager.default().requestData(
+                    for: primary,
+                    options: opts,
+                    dataReceivedHandler: { chunk in
+                        gate.append(chunk)
+                    },
+                    completionHandler: { error in
+                        gate.complete(error: error)
                     }
+                )
+                gate.setRequestID(reqID)
+            }
+        } onCancel: {
+            gate.cancel()
+        }
+    }
+
+    private final class ImageRequestGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>?
+        private var requestID: PHImageRequestID = PHInvalidImageRequestID
+        private var fallbackImage: CGImage?
+        private var cancelled = false
+
+        func attach(_ cont: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            if !alreadyCancelled {
+                continuation = cont
+            }
+            lock.unlock()
+            if alreadyCancelled {
+                cont.resume(returning: (nil, true))
+            }
+        }
+
+        func setRequestID(_ id: PHImageRequestID) {
+            var shouldCancel = false
+            lock.lock()
+            requestID = id
+            shouldCancel = cancelled && id != PHInvalidImageRequestID
+            lock.unlock()
+            if shouldCancel {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
+
+        func storeFallback(_ image: CGImage?) {
+            guard let image else { return }
+            lock.lock()
+            if continuation != nil {
+                fallbackImage = image
+            }
+            lock.unlock()
+        }
+
+        func finish(_ result: (cgImage: CGImage?, isInCloudSkipped: Bool)) {
+            var cont: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>?
+            lock.lock()
+            cont = continuation
+            continuation = nil
+            fallbackImage = nil
+            lock.unlock()
+            cont?.resume(returning: result)
+        }
+
+        func cancelOrTimeout(useFallbackIfLargeEnough: Bool) {
+            var cont: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>?
+            var reqID: PHImageRequestID = PHInvalidImageRequestID
+            var fb: CGImage?
+            lock.lock()
+            if !useFallbackIfLargeEnough {
+                cancelled = true
+            }
+            cont = continuation
+            continuation = nil
+            reqID = requestID
+            fb = fallbackImage
+            fallbackImage = nil
+            lock.unlock()
+
+            if reqID != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(reqID)
+            }
+            if let cont {
+                if useFallbackIfLargeEnough, let fb, max(fb.width, fb.height) >= 256 {
+                    cont.resume(returning: (fb, false))
+                } else {
+                    cont.resume(returning: (nil, true))
                 }
-            )
+            }
         }
     }
 
@@ -935,28 +1122,59 @@ public actor PhotoLibraryScanner {
         opts.isNetworkAccessAllowed = allowNetworkAccess
         opts.isSynchronous = false
 
-        return await withCheckedContinuation { continuation in
-            final class ResumeGuard: @unchecked Sendable { var done = false }
-            let guardBox = ResumeGuard()
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: 512, height: 512),
-                contentMode: .aspectFit,
-                options: opts
-            ) { nsImage, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                guard !isDegraded, !guardBox.done else { return }
-                guardBox.done = true
-                let cg = nsImage?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-                if let cg {
-                    continuation.resume(returning: (cg, false))
-                } else {
+        let gate = ImageRequestGate()
+        let timeoutSeconds: Int = allowNetworkAccess ? 60 : 15
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            gate.cancelOrTimeout(useFallbackIfLargeEnough: true)
+        }
+        defer { watchdog.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                let reqID = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 512, height: 512),
+                    contentMode: .aspectFit,
+                    options: opts
+                ) { nsImage, info in
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = info?[PHImageErrorKey] != nil
                     let inCloud = (info?[PHImageResultIsInCloudKey] as? Bool) ?? false
-                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                    let hasNetBlocked = !allowNetworkAccess && (inCloud || info?[PHImageErrorKey] != nil)
-                    continuation.resume(returning: (nil, inCloud || cancelled || hasNetBlocked))
+                    let cg = nsImage?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+
+                    let disposition = Self.evaluatePhotoKitImageCallback(
+                        hasImage: cg != nil,
+                        imageWidth: cg?.width ?? 0,
+                        imageHeight: cg?.height ?? 0,
+                        isDegraded: isDegraded,
+                        isCancelled: isCancelled,
+                        hasError: hasError,
+                        isInCloud: inCloud,
+                        allowNetworkAccess: allowNetworkAccess
+                    )
+
+                    switch disposition {
+                    case .waitForHighQuality:
+                        gate.storeFallback(cg)
+                    case .useImage:
+                        if let cg {
+                            gate.finish((cg, false))
+                        } else {
+                            gate.finish((nil, inCloud || isCancelled || !allowNetworkAccess))
+                        }
+                    case .skipICloud:
+                        gate.finish((nil, true))
+                    case .failCorrupt:
+                        gate.finish((nil, false))
+                    }
                 }
+                gate.setRequestID(reqID)
             }
+        } onCancel: {
+            gate.cancelOrTimeout(useFallbackIfLargeEnough: false)
         }
     }
 
@@ -972,6 +1190,73 @@ public actor PhotoLibraryScanner {
         return PerceptualHasher.analyzeCGImage(cgImage, computeVisionPrint: computeVision)
     }
 
+    /// Safety invariant: PhotoKit hands off an immutable AVAsset snapshot once to resultHandler.
+    private final class AVAssetTransfer: @unchecked Sendable {
+        let asset: AVAsset
+        init(_ asset: AVAsset) { self.asset = asset }
+    }
+
+    private enum VideoFetchOutcome: Sendable {
+        case url(URL)
+        case composition(AVAssetTransfer)
+        case skippedICloud
+        case corrupt
+    }
+
+    private final class VideoRequestGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<VideoFetchOutcome, Never>?
+        private var requestID: PHImageRequestID = PHInvalidImageRequestID
+        private var cancelled = false
+
+        func attach(_ cont: CheckedContinuation<VideoFetchOutcome, Never>) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            if !alreadyCancelled {
+                continuation = cont
+            }
+            lock.unlock()
+            if alreadyCancelled {
+                cont.resume(returning: .skippedICloud)
+            }
+        }
+
+        func setRequestID(_ id: PHImageRequestID) {
+            var shouldCancel = false
+            lock.lock()
+            requestID = id
+            shouldCancel = cancelled && id != PHInvalidImageRequestID
+            lock.unlock()
+            if shouldCancel {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
+
+        func finish(_ outcome: VideoFetchOutcome) {
+            var cont: CheckedContinuation<VideoFetchOutcome, Never>?
+            lock.lock()
+            cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: outcome)
+        }
+
+        func cancel() {
+            var cont: CheckedContinuation<VideoFetchOutcome, Never>?
+            var reqID: PHImageRequestID = PHInvalidImageRequestID
+            lock.lock()
+            cancelled = true
+            cont = continuation
+            continuation = nil
+            reqID = requestID
+            lock.unlock()
+            if reqID != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(reqID)
+            }
+            cont?.resume(returning: .skippedICloud)
+        }
+    }
+
     private static func hashPhotosVideo(
         _ asset: PHAsset,
         allowNetworkAccess: Bool
@@ -980,38 +1265,48 @@ public actor PhotoLibraryScanner {
         opts.deliveryMode = .mediumQualityFormat
         opts.isNetworkAccessAllowed = allowNetworkAccess
 
-        return await withCheckedContinuation { continuation in
-            final class ResumeGuard: @unchecked Sendable { var done = false }
-            let guardBox = ResumeGuard()
-            PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, info in
-                guard !guardBox.done else { return }
-                guardBox.done = true
-                guard let avAsset else {
-                    let inCloud = (info?[PHImageResultIsInCloudKey] as? Bool) ?? false
-                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                    let isCloudSkip = inCloud || cancelled || (!allowNetworkAccess && info?[PHImageErrorKey] != nil)
-                    continuation.resume(returning: isCloudSkip ? .skippedICloud : .corrupt)
-                    return
-                }
-                if let urlAsset = avAsset as? AVURLAsset {
-                    let url = urlAsset.url
-                    Task {
-                        let sig = await VideoKeyframeHasher.analyzeVideo(at: url).signature
-                        continuation.resume(returning: sig)
+        let gate = VideoRequestGate()
+        let timeoutSeconds: Int = allowNetworkAccess ? 90 : 25
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            gate.cancel()
+        }
+
+        let outcome: VideoFetchOutcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                let reqID = PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, info in
+                    guard let avAsset else {
+                        let inCloud = (info?[PHImageResultIsInCloudKey] as? Bool) ?? false
+                        let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                        let isCloudSkip = inCloud || cancelled || (!allowNetworkAccess && info?[PHImageErrorKey] != nil)
+                        gate.finish(isCloudSkip ? .skippedICloud : .corrupt)
+                        return
                     }
-                } else {
-                    // Safety invariant: PhotoKit hands off an immutable AVComposition snapshot once to resultHandler.
-                    final class AssetTransfer: @unchecked Sendable {
-                        let asset: AVAsset
-                        init(_ asset: AVAsset) { self.asset = asset }
-                    }
-                    let transfer = AssetTransfer(avAsset)
-                    Task {
-                        let sig = await VideoKeyframeHasher.analyzeAVAsset(transfer.asset).signature
-                        continuation.resume(returning: sig)
+                    if let urlAsset = avAsset as? AVURLAsset {
+                        gate.finish(.url(urlAsset.url))
+                    } else {
+                        gate.finish(.composition(AVAssetTransfer(avAsset)))
                     }
                 }
+                gate.setRequestID(reqID)
             }
+        } onCancel: {
+            gate.cancel()
+        }
+
+        watchdog.cancel()
+        if Task.isCancelled { return .skippedICloud }
+
+        switch outcome {
+        case .url(let url):
+            return await VideoKeyframeHasher.analyzeVideo(at: url).signature
+        case .composition(let transfer):
+            return await VideoKeyframeHasher.analyzeAVAsset(transfer.asset).signature
+        case .skippedICloud:
+            return .skippedICloud
+        case .corrupt:
+            return .corrupt
         }
     }
 }

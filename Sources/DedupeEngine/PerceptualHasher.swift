@@ -4,6 +4,7 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import ImageIO
+import Metal
 import Vision
 
 public enum ExactHasher {
@@ -458,11 +459,23 @@ public enum PerceptualHasher {
         return prints
     }
 
+    private static let hasHardwareMetalDevice: Bool = (MTLCreateSystemDefaultDevice() != nil)
+
     private static func extractSingleVisionFeaturePrint(
         _ cgImage: CGImage,
         orientation: CGImagePropertyOrientation
     ) -> Data? {
         let request = VNGenerateImageFeaturePrintRequest()
+        if !hasHardwareMetalDevice, let stageMap = try? request.supportedComputeStageDevices {
+            for (stage, devices) in stageMap {
+                if let cpu = devices.first(where: {
+                    if case .cpu = $0 { return true }
+                    return false
+                }) {
+                    request.setComputeDevice(cpu, for: stage)
+                }
+            }
+        }
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
             try handler.perform([request])

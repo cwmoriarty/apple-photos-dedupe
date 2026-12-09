@@ -130,7 +130,8 @@ final class ScanViewModel {
     var photosAccessDenied = false
 
     private var selectedAnchorAssetID: String?
-    private var cachedRecords: [ScannedItemRecord] = []
+    @ObservationIgnored private var cachedRecords: [ScannedItemRecord] = []
+    @ObservationIgnored private var recordIndexByID: [String: Int] = [:]
     private var protectedAlbumAssetIDs: Set<String> = []
     private var scanTask: Task<Void, Never>?
     private var reclusterTask: Task<Void, Never>?
@@ -321,6 +322,8 @@ final class ScanViewModel {
         scanTask = Task { [weak self] in
             do {
                 let session: ScanSession
+                var fetchedAlbums: [UserAlbumInfo]?
+                var fetchedLockedIDs: Set<String> = []
                 switch mode {
                 case .photosLibrary:
                     session = try await scannerRef.scanPhotosLibrary(
@@ -332,11 +335,8 @@ final class ScanViewModel {
                         policy: policy,
                         onProgress: progressHandler
                     )
-                    let albums = await stagerRef.fetchUserAlbums()
-                    let lockedIDs = await stagerRef.assetIDs(inAlbumsWithIDs: albumIDs)
-                    self?.availableAlbums = albums
-                    self?.protectedAlbumAssetIDs = lockedIDs
-                    self?.lastScanAllowedICloud = allowNet
+                    fetchedAlbums = await stagerRef.fetchUserAlbums()
+                    fetchedLockedIDs = await stagerRef.assetIDs(inAlbumsWithIDs: albumIDs)
                 case .localFolder:
                     guard let folderURL else {
                         self?.isScanning = false
@@ -350,8 +350,6 @@ final class ScanViewModel {
                         policy: policy,
                         onProgress: progressHandler
                     )
-                    self?.protectedAlbumAssetIDs = []
-                    self?.lastScanAllowedICloud = nil
                 }
 
                 guard let self, !Task.isCancelled else {
@@ -360,7 +358,12 @@ final class ScanViewModel {
                     return
                 }
 
-                self.cachedRecords = session.records
+                if let fetchedAlbums {
+                    self.availableAlbums = fetchedAlbums
+                }
+                self.protectedAlbumAssetIDs = fetchedLockedIDs
+                self.lastScanAllowedICloud = (mode == .photosLibrary) ? allowNet : nil
+                self.setCachedRecords(session.records)
                 let ordered = self.sortGroups(session.groups)
                 self.groups = ordered
                 self.recomputeTotals()
@@ -392,6 +395,8 @@ final class ScanViewModel {
         scanTask = nil
         reclusterTask?.cancel()
         reclusterTask = nil
+        enrichGroupTask?.cancel()
+        enrichGroupTask = nil
         isScanning = false
         progress = nil
     }
@@ -453,7 +458,9 @@ final class ScanViewModel {
                 }
             }
             if !trashedIDs.isEmpty {
-                cachedRecords.removeAll { trashedIDs.contains($0.asset.id) }
+                var remaining = cachedRecords
+                remaining.removeAll { trashedIDs.contains($0.asset.id) }
+                setCachedRecords(remaining)
                 preferredKeeperAssetIDs.subtract(trashedIDs)
                 excludedAssetIDs.subtract(trashedIDs)
                 scheduleRecluster(debounced: false)
@@ -529,29 +536,121 @@ final class ScanViewModel {
         }.value
     }
 
+    private final class ThumbnailRequestGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<NSImage?, Never>?
+        private var requestID: PHImageRequestID = PHInvalidImageRequestID
+        private var fallbackImage: NSImage?
+        private var cancelled = false
+
+        func attach(_ cont: CheckedContinuation<NSImage?, Never>) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            if !alreadyCancelled {
+                continuation = cont
+            }
+            lock.unlock()
+            if alreadyCancelled {
+                cont.resume(returning: nil)
+            }
+        }
+
+        func setRequestID(_ id: PHImageRequestID) {
+            var shouldCancel = false
+            lock.lock()
+            requestID = id
+            shouldCancel = cancelled && id != PHInvalidImageRequestID
+            lock.unlock()
+            if shouldCancel {
+                PHImageManager.default().cancelImageRequest(id)
+            }
+        }
+
+        func storeFallback(_ image: NSImage?) {
+            guard let image else { return }
+            lock.lock()
+            if continuation != nil {
+                fallbackImage = image
+            }
+            lock.unlock()
+        }
+
+        func finish(_ image: NSImage?) {
+            var cont: CheckedContinuation<NSImage?, Never>?
+            lock.lock()
+            cont = continuation
+            continuation = nil
+            fallbackImage = nil
+            lock.unlock()
+            cont?.resume(returning: image)
+        }
+
+        func cancelOrTimeout(useFallback: Bool) {
+            var cont: CheckedContinuation<NSImage?, Never>?
+            var reqID: PHImageRequestID = PHInvalidImageRequestID
+            var fb: NSImage?
+            lock.lock()
+            if !useFallback {
+                cancelled = true
+            }
+            cont = continuation
+            continuation = nil
+            reqID = requestID
+            fb = useFallback ? fallbackImage : nil
+            fallbackImage = nil
+            lock.unlock()
+            if reqID != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(reqID)
+            }
+            cont?.resume(returning: fb)
+        }
+    }
+
     private func loadPhotoKitThumbnail(localIdentifier: String, targetPixelSize: Int) async -> NSImage? {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let phAsset = fetched.firstObject else { return nil }
 
+        let allowNet = allowICloudDownloads
         let opts = PHImageRequestOptions()
         opts.deliveryMode = .highQualityFormat
         opts.resizeMode = .fast
-        opts.isNetworkAccessAllowed = allowICloudDownloads
+        opts.isNetworkAccessAllowed = allowNet
 
-        return await withCheckedContinuation { continuation in
-            final class Once: @unchecked Sendable { var done = false }
-            let once = Once()
-            PHImageManager.default().requestImage(
-                for: phAsset,
-                targetSize: CGSize(width: targetPixelSize, height: targetPixelSize),
-                contentMode: .aspectFit,
-                options: opts
-            ) { image, info in
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                guard !degraded, !once.done else { return }
-                once.done = true
-                continuation.resume(returning: image)
+        let gate = ThumbnailRequestGate()
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(allowNet ? 45 : 12))
+            gate.cancelOrTimeout(useFallback: true)
+        }
+        defer { watchdog.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                let reqID = PHImageManager.default().requestImage(
+                    for: phAsset,
+                    targetSize: CGSize(width: targetPixelSize, height: targetPixelSize),
+                    contentMode: .aspectFit,
+                    options: opts
+                ) { image, info in
+                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = info?[PHImageErrorKey] != nil
+                    let inCloud = (info?[PHImageResultIsInCloudKey] as? Bool) ?? false
+
+                    if cancelled {
+                        gate.finish(nil)
+                        return
+                    }
+                    if !degraded || (inCloud && !allowNet) || hasError || image == nil {
+                        gate.finish(image)
+                    } else {
+                        gate.storeFallback(image)
+                    }
+                }
+                gate.setRequestID(reqID)
             }
+        } onCancel: {
+            gate.cancelOrTimeout(useFallback: false)
         }
     }
 
@@ -560,7 +659,7 @@ final class ScanViewModel {
     private func resetResults() {
         reclusterTask?.cancel()
         enrichGroupTask?.cancel()
-        cachedRecords = []
+        setCachedRecords([])
         groups = []
         totalStageableCount = 0
         totalReclaimableBytes = 0
@@ -622,7 +721,7 @@ final class ScanViewModel {
                     self?.progress = nil
                     return
                 }
-                self.cachedRecords = enriched
+                self.setCachedRecords(enriched)
                 self.isScanning = false
                 self.progress = nil
                 self.scheduleRecluster(debounced: false)
@@ -714,10 +813,24 @@ final class ScanViewModel {
         totalReclaimableBytes = bytes
     }
 
+    private func setCachedRecords(_ newRecords: [ScannedItemRecord]) {
+        cachedRecords = newRecords
+        var map: [String: Int] = [:]
+        map.reserveCapacity(newRecords.count)
+        for (idx, rec) in newRecords.enumerated() {
+            map[rec.asset.id] = idx
+        }
+        recordIndexByID = map
+    }
+
     private func enrichSelectedGroupIfNeeded(_ group: DuplicateGroup) {
-        let memberIDs = Set(group.assets.map(\.id))
-        let targetRecords = cachedRecords.filter {
-            memberIDs.contains($0.asset.id) && $0.asset.localFileURL == nil && ($0.asset.byteSize == 0 || $0.exactSHA256 == nil)
+        let targetRecords: [ScannedItemRecord] = group.assets.compactMap { asset in
+            guard asset.localFileURL == nil,
+                  let idx = recordIndexByID[asset.id]
+            else { return nil }
+            let rec = cachedRecords[idx]
+            guard rec.asset.byteSize == 0 || rec.exactSHA256 == nil else { return nil }
+            return rec
         }
         guard !targetRecords.isEmpty else { return }
 
@@ -733,9 +846,9 @@ final class ScanViewModel {
             )
             guard let self, !Task.isCancelled, !enriched.isEmpty else { return }
 
-            for idx in self.cachedRecords.indices {
+            for (assetID, info) in enriched {
+                guard let idx = self.recordIndexByID[assetID], idx < self.cachedRecords.count else { continue }
                 let rec = self.cachedRecords[idx]
-                guard let info = enriched[rec.asset.id] else { continue }
                 let newBytes = info.byteSize > 0 ? info.byteSize : rec.asset.byteSize
                 let newSHA = info.sha256 ?? rec.exactSHA256
                 let updatedAsset = CandidateAsset(
@@ -759,7 +872,7 @@ final class ScanViewModel {
 
             if let gIdx = self.groups.firstIndex(where: { $0.id == targetGroupID }) {
                 let oldGroup = self.groups[gIdx]
-                let updatedAssets = oldGroup.assets.map { a -> CandidateAsset in
+                let rawUpdatedAssets = oldGroup.assets.map { a -> CandidateAsset in
                     guard let info = enriched[a.id], info.byteSize > 0 else { return a }
                     return CandidateAsset(
                         id: a.id,
@@ -778,20 +891,33 @@ final class ScanViewModel {
                         isCorrupt: a.isCorrupt
                     )
                 }
-                let shas = Set(updatedAssets.compactMap { a in
-                    self.cachedRecords.first(where: { $0.asset.id == a.id })?.exactSHA256
+
+                let decision = self.currentPolicy.selectDuplicatesToStage(in: rawUpdatedAssets)
+                let newKeeperID = decision.keeperID ?? oldGroup.keeperID
+                let orderedUpdatedAssets = rawUpdatedAssets.sorted { lhs, rhs in
+                    if lhs.id == newKeeperID { return true }
+                    if rhs.id == newKeeperID { return false }
+                    if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
+                    if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
+                    return lhs.byteSize > rhs.byteSize
+                }
+
+                let shas = Set(orderedUpdatedAssets.compactMap { a -> String? in
+                    guard let idx = self.recordIndexByID[a.id], idx < self.cachedRecords.count else { return nil }
+                    return self.cachedRecords[idx].exactSHA256
                 })
-                let allHaveSHA = updatedAssets.allSatisfy { a in
-                    self.cachedRecords.first(where: { $0.asset.id == a.id })?.exactSHA256 != nil
+                let allHaveSHA = orderedUpdatedAssets.allSatisfy { a in
+                    guard let idx = self.recordIndexByID[a.id], idx < self.cachedRecords.count else { return false }
+                    return self.cachedRecords[idx].exactSHA256 != nil
                 }
                 let isExact = allHaveSHA && shas.count == 1
                 self.groups[gIdx] = DuplicateGroup(
                     id: oldGroup.id,
                     matchTier: isExact ? .exactSHA256 : oldGroup.matchTier,
                     similarityPercent: isExact ? 100 : oldGroup.similarityPercent,
-                    assets: updatedAssets,
-                    keeperID: oldGroup.keeperID,
-                    stageIDs: oldGroup.stageIDs
+                    assets: orderedUpdatedAssets,
+                    keeperID: newKeeperID,
+                    stageIDs: decision.keeperID != nil ? decision.stageIDs : oldGroup.stageIDs
                 )
                 self.recomputeTotals()
             }

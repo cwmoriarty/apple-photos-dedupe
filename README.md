@@ -19,7 +19,7 @@ brew install --cask cwmoriarty/tap/apple-photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`apple-photos-dedupe-1.0.2.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+1. Download **`apple-photos-dedupe-1.0.3.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
 2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
 3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, clicking **Skip** on any photo you want to keep too, or opening **Loupe Compare**), then click **Stage to Album**.
 4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
@@ -103,7 +103,7 @@ $$k = \left\lfloor \frac{r}{m} \right\rfloor \text{ bits}$$
 - For $r \le 3$ ($95\%\text{–}100\%$): $k = 0$ (`4` direct array lookups per hash).
 - For $4 \le r \le 7$ ($89\%\text{–}94\%$): $k = 1$ (`1 + 16 = 17` direct array lookups per block $\times 4$ blocks).
 
-Because each table is read-only and stores `UInt64` hashes contiguously alongside node indices, `DispatchQueue.concurrentPerform` queries all unique nodes in parallel across CPU cores with L1/L2 cache locality (`400,000` items cluster in under `1` second at `92%` with `90°` rotations). For `Apple Vision` libraries larger than `2,500` items, `64`-bit Rademacher SimHash projections feed the same MIH pre-filter before verifying exact `vDSP_dotpr` cosine similarity.
+Because each table is read-only and stores `UInt64` hashes contiguously alongside node indices, `DispatchQueue.concurrentPerform` queries all unique nodes in parallel across CPU cores with L1/L2 cache locality (`400,000` items cluster in under `1` second at `92%` with `90°` rotations). For `Apple Vision` libraries larger than `2,500` items, `6` independent `12`-bit Rademacher LSH band tables with `1`-bit multi-probe generate candidate pairs before verifying exact `vDSP_dotpr` cosine similarity.
 
 #### Star-Pivot Graph Partitioning vs. Single-Linkage `Union-Find`
 

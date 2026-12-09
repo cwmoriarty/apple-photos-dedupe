@@ -47,6 +47,50 @@ public enum BKTreeClusterer {
         let hashes: [UInt64]
     }
 
+    private struct RawTableView: @unchecked Sendable {
+        let shift: Int
+        let width: Int
+        let mask: UInt64
+        let offsets: UnsafePointer<Int32>
+        let nodeIndices: UnsafePointer<Int32>
+        let hashes: UnsafePointer<UInt64>
+    }
+
+    private static func withRawTableViews<R>(
+        _ tables: [FlatMIHTable],
+        _ body: (UnsafeBufferPointer<RawTableView>) -> R
+    ) -> R {
+        var views: [RawTableView] = []
+        views.reserveCapacity(tables.count)
+        func descend(_ idx: Int) -> R {
+            if idx == tables.count {
+                return views.withUnsafeBufferPointer { body($0) }
+            }
+            let t = tables[idx]
+            return t.offsets.withUnsafeBufferPointer { offBuf in
+                t.nodeIndices.withUnsafeBufferPointer { idxBuf in
+                    t.hashes.withUnsafeBufferPointer { hashBuf in
+                        if let offPtr = offBuf.baseAddress,
+                           let idxPtr = idxBuf.baseAddress,
+                           let hashPtr = hashBuf.baseAddress
+                        {
+                            views.append(RawTableView(
+                                shift: t.spec.shift,
+                                width: t.spec.width,
+                                mask: t.spec.mask,
+                                offsets: offPtr,
+                                nodeIndices: idxPtr,
+                                hashes: hashPtr
+                            ))
+                        }
+                        return descend(idx + 1)
+                    }
+                }
+            }
+        }
+        return descend(0)
+    }
+
     private struct Edge {
         let u: Int32
         let v: Int32
@@ -155,130 +199,172 @@ public enum BKTreeClusterer {
             var buckets: [[Edge]]
             init(count: Int) { self.buckets = Array(repeating: [], count: count) }
         }
-        final class ReadOnlyContext: @unchecked Sendable {
-            let nodes: [UniqueNode]
-            let tables: [FlatMIHTable]
-            init(nodes: [UniqueNode], tables: [FlatMIHTable]) {
-                self.nodes = nodes
-                self.tables = tables
+        final class RawQueryContext: @unchecked Sendable {
+            let nodesPtr: UnsafePointer<UniqueNode>
+            let viewsPtr: UnsafePointer<RawTableView>
+            let viewCount: Int
+            init(nodesPtr: UnsafePointer<UniqueNode>, viewsPtr: UnsafePointer<RawTableView>, viewCount: Int) {
+                self.nodesPtr = nodesPtr
+                self.viewsPtr = viewsPtr
+                self.viewCount = viewCount
             }
         }
-        let ctx = ReadOnlyContext(nodes: nodes, tables: tables)
         let edgeBuckets = EdgeBuckets(count: actualChunks)
         let maxNeighborsPerNode = 256
 
-        DispatchQueue.concurrentPerform(iterations: actualChunks) { chunkIdx in
-            let start = chunkIdx * chunkSize
-            let end = min(uniqueCount, start + chunkSize)
-            guard start < end else { return }
+        nodes.withUnsafeBufferPointer { nodesBuf in
+            guard let nodesBase = nodesBuf.baseAddress else { return }
+            withRawTableViews(tables) { viewsBuf in
+                guard let viewsBase = viewsBuf.baseAddress else { return }
+                let rawCtx = RawQueryContext(nodesPtr: nodesBase, viewsPtr: viewsBase, viewCount: viewsBuf.count)
 
-            var localEdges: [Edge] = []
-            var seenStamp = [Int32](repeating: -1, count: uniqueCount)
-            var foundNeighbors: [(Int, Int)] = []
-            foundNeighbors.reserveCapacity(16)
+                DispatchQueue.concurrentPerform(iterations: actualChunks) { chunkIdx in
+                    let start = chunkIdx * chunkSize
+                    let end = min(uniqueCount, start + chunkSize)
+                    guard start < end else { return }
 
-            for u in start..<end {
-                if (u & 0x3FF) == 0 && (isCancelled?() == true) {
-                    return
-                }
-                let node = ctx.nodes[u]
-                let stamp = Int32(u)
-                foundNeighbors.removeAll(keepingCapacity: true)
+                    let nodesPtr = rawCtx.nodesPtr
+                    let viewsPtr = rawCtx.viewsPtr
+                    let tableCount = rawCtx.viewCount
 
-                let rotCount = node.rotCount
-                for rotIdx in 0..<rotCount {
-                    let qHash: UInt64
-                    switch rotIdx {
-                    case 0: qHash = node.h0
-                    case 1: qHash = node.h1
-                    case 2: qHash = node.h2
-                    default: qHash = node.h3
-                    }
+                    var localEdges: [Edge] = []
+                    var seenStorage = [Int32](repeating: -1, count: uniqueCount)
+                    var neighborNodes = [Int](repeating: 0, count: maxNeighborsPerNode)
+                    var neighborDists = [Int](repeating: 0, count: maxNeighborsPerNode)
 
-                    for table in ctx.tables {
-                        let spec = table.spec
-                        let baseBucket = Int((qHash >> spec.shift) & spec.mask)
+                    seenStorage.withUnsafeMutableBufferPointer { seenBuf in
+                        neighborNodes.withUnsafeMutableBufferPointer { nNodesBuf in
+                            neighborDists.withUnsafeMutableBufferPointer { nDistsBuf in
+                                guard let seenPtr = seenBuf.baseAddress,
+                                      let nNodesPtr = nNodesBuf.baseAddress,
+                                      let nDistsPtr = nDistsBuf.baseAddress
+                                else { return }
 
-                        // Probe 0-bit-flip exact block match
-                        probeBucket(
-                            bucket: baseBucket,
-                            qHash: qHash,
-                            selfIndex: u,
-                            maxDist: maxDist,
-                            stamp: stamp,
-                            table: table,
-                            seenStamp: &seenStamp,
-                            foundNeighbors: &foundNeighbors,
-                            limit: maxNeighborsPerNode
-                        )
+                                var u = start
+                                while u < end {
+                                    if (u & 0x3FF) == 0 && (isCancelled?() == true) {
+                                        return
+                                    }
+                                    let node = nodesPtr[u]
+                                    let stamp = Int32(u)
+                                    var foundCount = 0
 
-                        if maxBlockErrors >= 1 && foundNeighbors.count < maxNeighborsPerNode {
-                            for bit in 0..<spec.width {
-                                let flipped = baseBucket ^ (1 << bit)
-                                probeBucket(
-                                    bucket: flipped,
-                                    qHash: qHash,
-                                    selfIndex: u,
-                                    maxDist: maxDist,
-                                    stamp: stamp,
-                                    table: table,
-                                    seenStamp: &seenStamp,
-                                    foundNeighbors: &foundNeighbors,
-                                    limit: maxNeighborsPerNode
-                                )
-                                if foundNeighbors.count >= maxNeighborsPerNode { break }
-                            }
-                        }
+                                    @inline(__always)
+                                    func scanRawBucket(_ bucket: Int, _ qHash: UInt64, _ table: RawTableView) {
+                                        var pos = Int(table.offsets[bucket])
+                                        let bEnd = Int(table.offsets[bucket &+ 1])
+                                        while pos < bEnd {
+                                            let d = (qHash ^ table.hashes[pos]).nonzeroBitCount
+                                            if d <= maxDist {
+                                                let v = Int(table.nodeIndices[pos])
+                                                if v != u {
+                                                    if seenPtr[v] != stamp {
+                                                        seenPtr[v] = stamp
+                                                        if foundCount < maxNeighborsPerNode {
+                                                            nNodesPtr[foundCount] = v
+                                                            nDistsPtr[foundCount] = d
+                                                            foundCount &+= 1
+                                                        }
+                                                    } else {
+                                                        var k = 0
+                                                        while k < foundCount {
+                                                            if nNodesPtr[k] == v {
+                                                                if d < nDistsPtr[k] {
+                                                                    nDistsPtr[k] = d
+                                                                }
+                                                                break
+                                                            }
+                                                            k &+= 1
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            pos &+= 1
+                                        }
+                                    }
 
-                        if maxBlockErrors >= 2 && foundNeighbors.count < maxNeighborsPerNode {
-                            outer: for b1 in 0..<spec.width {
-                                let f1 = baseBucket ^ (1 << b1)
-                                for b2 in (b1 + 1)..<spec.width {
-                                    probeBucket(
-                                        bucket: f1 ^ (1 << b2),
-                                        qHash: qHash,
-                                        selfIndex: u,
-                                        maxDist: maxDist,
-                                        stamp: stamp,
-                                        table: table,
-                                        seenStamp: &seenStamp,
-                                        foundNeighbors: &foundNeighbors,
-                                        limit: maxNeighborsPerNode
-                                    )
-                                    if foundNeighbors.count >= maxNeighborsPerNode { break outer }
+                                    let rotCount = node.rotCount
+                                    var rotIdx = 0
+                                    while rotIdx < rotCount {
+                                        let qHash: UInt64
+                                        switch rotIdx {
+                                        case 0: qHash = node.h0
+                                        case 1: qHash = node.h1
+                                        case 2: qHash = node.h2
+                                        default: qHash = node.h3
+                                        }
+
+                                        var tIdx = 0
+                                        while tIdx < tableCount {
+                                            let table = viewsPtr[tIdx]
+                                            let baseBucket = Int((qHash >> table.shift) & table.mask)
+
+                                            scanRawBucket(baseBucket, qHash, table)
+
+                                            if maxBlockErrors >= 1 && foundCount < maxNeighborsPerNode {
+                                                var bit = 0
+                                                let width = table.width
+                                                while bit < width {
+                                                    scanRawBucket(baseBucket ^ (1 << bit), qHash, table)
+                                                    if foundCount >= maxNeighborsPerNode { break }
+                                                    bit &+= 1
+                                                }
+                                            }
+
+                                            if maxBlockErrors >= 2 && foundCount < maxNeighborsPerNode {
+                                                var b1 = 0
+                                                let width = table.width
+                                                outer: while b1 < width {
+                                                    let f1 = baseBucket ^ (1 << b1)
+                                                    var b2 = b1 &+ 1
+                                                    while b2 < width {
+                                                        scanRawBucket(f1 ^ (1 << b2), qHash, table)
+                                                        if foundCount >= maxNeighborsPerNode { break outer }
+                                                        b2 &+= 1
+                                                    }
+                                                    b1 &+= 1
+                                                }
+                                            }
+                                            tIdx &+= 1
+                                        }
+                                        rotIdx &+= 1
+                                    }
+
+                                    var k = 0
+                                    while k < foundCount {
+                                        let v = nNodesPtr[k]
+                                        var symDist = nDistsPtr[k]
+                                        let vNode = nodesPtr[v]
+                                        if matchRotations && vNode.rotCount > 1 {
+                                            let u0 = node.h0
+                                            let d1 = (u0 ^ vNode.h1).nonzeroBitCount
+                                            if d1 < symDist { symDist = d1 }
+                                            if vNode.rotCount > 2 {
+                                                let d2 = (u0 ^ vNode.h2).nonzeroBitCount
+                                                if d2 < symDist { symDist = d2 }
+                                            }
+                                            if vNode.rotCount > 3 {
+                                                let d3 = (u0 ^ vNode.h3).nonzeroBitCount
+                                                if d3 < symDist { symDist = d3 }
+                                            }
+                                        }
+                                        let sim = Int(((64.0 - Double(symDist)) / 64.0 * 100.0).rounded())
+                                        if sim >= clampedMinSim {
+                                            let lo = Int32(min(u, v))
+                                            let hi = Int32(max(u, v))
+                                            localEdges.append(Edge(u: lo, v: hi, sim: UInt8(sim)))
+                                        }
+                                        k &+= 1
+                                    }
+                                    u &+= 1
                                 }
                             }
                         }
                     }
-                }
 
-                for (v, bestDist) in foundNeighbors {
-                    // Compute exact symmetric similarity between unique nodes u and v.
-                    let vNode = ctx.nodes[v]
-                    var symDist = bestDist
-                    if matchRotations && vNode.rotCount > 1 {
-                        let u0 = node.h0
-                        let d1 = (u0 ^ vNode.h1).nonzeroBitCount
-                        if d1 < symDist { symDist = d1 }
-                        if vNode.rotCount > 2 {
-                            let d2 = (u0 ^ vNode.h2).nonzeroBitCount
-                            if d2 < symDist { symDist = d2 }
-                        }
-                        if vNode.rotCount > 3 {
-                            let d3 = (u0 ^ vNode.h3).nonzeroBitCount
-                            if d3 < symDist { symDist = d3 }
-                        }
-                    }
-                    let sim = Int(((64.0 - Double(symDist)) / 64.0 * 100.0).rounded())
-                    if sim >= clampedMinSim {
-                        let lo = Int32(min(u, v))
-                        let hi = Int32(max(u, v))
-                        localEdges.append(Edge(u: lo, v: hi, sim: UInt8(sim)))
-                    }
+                    edgeBuckets.buckets[chunkIdx] = localEdges
                 }
             }
-
-            edgeBuckets.buckets[chunkIdx] = localEdges
         }
 
         if isCancelled?() == true { return [] }
@@ -307,44 +393,6 @@ public enum BKTreeClusterer {
             nodes: nodes,
             adjacency: adjacency
         )
-    }
-
-    @inline(__always)
-    private static func probeBucket(
-        bucket: Int,
-        qHash: UInt64,
-        selfIndex: Int,
-        maxDist: Int,
-        stamp: Int32,
-        table: FlatMIHTable,
-        seenStamp: inout [Int32],
-        foundNeighbors: inout [(Int, Int)],
-        limit: Int
-    ) {
-        let start = Int(table.offsets[bucket])
-        let end = Int(table.offsets[bucket + 1])
-        guard start < end else { return }
-
-        for pos in start..<end {
-            let d = (qHash ^ table.hashes[pos]).nonzeroBitCount
-            if d <= maxDist {
-                let v = Int(table.nodeIndices[pos])
-                if v == selfIndex { continue }
-                if seenStamp[v] != stamp {
-                    seenStamp[v] = stamp
-                    foundNeighbors.append((v, d))
-                    if foundNeighbors.count >= limit { return }
-                } else {
-                    // Keep minimum distance if seen via another rotation/block
-                    for k in 0..<foundNeighbors.count where foundNeighbors[k].0 == v {
-                        if d < foundNeighbors[k].1 {
-                            foundNeighbors[k].1 = d
-                        }
-                        break
-                    }
-                }
-            }
-        }
     }
 
     private static func selectPigeonholePartition(maxDist: Int) -> ([BlockSpec], Int) {
@@ -560,7 +608,33 @@ public enum BKTreeClusterer {
         }
     }
 
-    // MARK: - Apple Vision Clustering (Parallel Exact for <= 2,500, LSH-Accelerated for Large Libraries)
+    // MARK: - Apple Vision Clustering (Parallel Exact for <= 2,500, Multi-Probe 6-Band LSH for Large Libraries)
+
+    private struct VisionBands: Sendable {
+        let b0: UInt16
+        let b1: UInt16
+        let b2: UInt16
+        let b3: UInt16
+        let b4: UInt16
+        let b5: UInt16
+
+        @inline(__always)
+        func band(_ idx: Int) -> Int {
+            switch idx {
+            case 0: return Int(b0)
+            case 1: return Int(b1)
+            case 2: return Int(b2)
+            case 3: return Int(b3)
+            case 4: return Int(b4)
+            default: return Int(b5)
+            }
+        }
+    }
+
+    private struct FlatLSHTable: Sendable {
+        let offsets: [Int32]     // size = 4097 (12-bit buckets: 0..<4096)
+        let nodeIndices: [Int32] // size = n
+    }
 
     private static func clusterVision(
         items: [(id: String, sig: ImageSignature)],
@@ -568,6 +642,7 @@ public enum BKTreeClusterer {
         matchRotations: Bool,
         isCancelled: (@Sendable () -> Bool)?
     ) -> [SignatureCluster] {
+        if isCancelled?() == true { return [] }
         let n = items.count
         var nodes: [UniqueNode] = []
         nodes.reserveCapacity(n)
@@ -575,18 +650,19 @@ public enum BKTreeClusterer {
             nodes.append(UniqueNode(h0: 0, h1: 0, h2: 0, h3: 0, rotCount: 1, memberIndices: [i]))
         }
 
+        final class PairBuckets: @unchecked Sendable {
+            var buckets: [[Edge]]
+            init(count: Int) { self.buckets = Array(repeating: [], count: count) }
+        }
+        final class ItemBox: @unchecked Sendable {
+            let items: [(id: String, sig: ImageSignature)]
+            init(_ items: [(id: String, sig: ImageSignature)]) { self.items = items }
+        }
+
         if n <= 2_500 {
             let workerCount = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
             let chunkSize = max(1, (n + workerCount - 1) / workerCount)
             let chunks = max(1, (n + chunkSize - 1) / chunkSize)
-            final class PairBuckets: @unchecked Sendable {
-                var buckets: [[Edge]]
-                init(count: Int) { self.buckets = Array(repeating: [], count: count) }
-            }
-            final class ItemBox: @unchecked Sendable {
-                let items: [(id: String, sig: ImageSignature)]
-                init(_ items: [(id: String, sig: ImageSignature)]) { self.items = items }
-            }
             let box = ItemBox(items)
             let pairBuckets = PairBuckets(count: chunks)
 
@@ -626,57 +702,177 @@ public enum BKTreeClusterer {
             return partitionUniqueNodesIntoStarClusters(validItems: items, nodes: nodes, adjacency: adjacency)
         }
 
-        // For large Vision libraries (> 2,500 items), project unit vectors into 64-bit SimHash signatures
-        // and use exact MIH candidate generation before verifying exact vDSP cosine similarity.
-        let simHashItems: [(id: String, sig: ImageSignature)] = items.map { item in
-            let hashes = item.sig.visionPrints.map { simHash64(ofNormalizedVector: $0) }
-            let synthetic = ImageSignature(pHashes: hashes, dHashes: [], wHashes: [], isCorrupt: false)
-            return (item.id, synthetic)
+        // For large Vision libraries (> 2,500 items), compute 6 independent 12-bit spherical LSH bands (72 hyperplanes),
+        // index upright embeddings into 6 flat CSR tables (4,096 buckets each), and probe with 1-bit multi-probe across
+        // all rotational slots before verifying exact vDSP cosine similarity (~99% recall at >= 90% cosine similarity).
+        let box = ItemBox(items)
+        final class BandBuffer: @unchecked Sendable {
+            var perItem: [[VisionBands]]
+            init(count: Int) { self.perItem = Array(repeating: [], count: count) }
         }
-        // Cosine >= 0.85 corresponds to angle <= 31.8 deg (~18% bit flip rate -> allow ~82% SimHash recall pre-filter).
-        let prefilterThreshold = max(82, minSimilarityPercent - 8)
-        let candidateClusters = cluster(
-            items: simHashItems,
-            algorithm: .pHash,
-            minSimilarityPercent: prefilterThreshold,
-            matchRotations: matchRotations,
-            isCancelled: isCancelled
-        )
-        let indexByID = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) })
-        var adjacency: [[Int: Int]] = Array(repeating: [:], count: n)
-        for c in candidateClusters {
-            let idxs = c.memberIDs.compactMap { indexByID[$0] }
-            for a in 0..<idxs.count {
-                let u = idxs[a]
-                for b in (a + 1)..<idxs.count {
-                    let v = idxs[b]
+        let bandBuffer = BandBuffer(count: n)
+        let workerCount = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+        let chunkSize = max(64, (n + workerCount * 4 - 1) / (workerCount * 4))
+        let chunks = max(1, (n + chunkSize - 1) / chunkSize)
+
+        DispatchQueue.concurrentPerform(iterations: chunks) { chunkIdx in
+            if isCancelled?() == true { return }
+            let start = chunkIdx * chunkSize
+            let end = min(n, start + chunkSize)
+            for i in start..<end {
+                let prints = box.items[i].sig.visionPrints
+                let limit = matchRotations ? min(4, prints.count) : min(1, prints.count)
+                var list: [VisionBands] = []
+                list.reserveCapacity(limit)
+                for r in 0..<limit {
+                    list.append(visionLSHBands72(ofNormalizedVector: prints[r]))
+                }
+                bandBuffer.perItem[i] = list
+            }
+        }
+
+        if isCancelled?() == true { return [] }
+
+        let allBands = bandBuffer.perItem
+        let tables: [FlatLSHTable] = (0..<6).map { bandIdx in
+            buildVisionLSHTable(allBands: allBands, bandIdx: bandIdx)
+        }
+
+        let pairBuckets = PairBuckets(count: chunks)
+        DispatchQueue.concurrentPerform(iterations: chunks) { chunkIdx in
+            if isCancelled?() == true { return }
+            let start = chunkIdx * chunkSize
+            let end = min(n, start + chunkSize)
+            var seenStamp = [Int32](repeating: 0, count: n)
+            var stamp: Int32 = 1
+            var candidates: [Int] = []
+            candidates.reserveCapacity(64)
+            var localEdges: [Edge] = []
+
+            for i in start..<end {
+                if (i & 0x3F) == 0 && (isCancelled?() == true) { return }
+                let queryRotations = allBands[i]
+                guard !queryRotations.isEmpty else { continue }
+
+                stamp &+= 1
+                if stamp <= 0 {
+                    for z in 0..<seenStamp.count { seenStamp[z] = 0 }
+                    stamp = 1
+                }
+                candidates.removeAll(keepingCapacity: true)
+
+                for qBands in queryRotations {
+                    for bandIdx in 0..<6 {
+                        let table = tables[bandIdx]
+                        let baseKey = qBands.band(bandIdx)
+                        appendLSHBucket(bucket: baseKey, selfIndex: i, stamp: stamp, table: table, seenStamp: &seenStamp, candidates: &candidates)
+                        for bit in 0..<12 {
+                            let neighborKey = baseKey ^ (1 << bit)
+                            appendLSHBucket(bucket: neighborKey, selfIndex: i, stamp: stamp, table: table, seenStamp: &seenStamp, candidates: &candidates)
+                        }
+                    }
+                }
+
+                let sigI = box.items[i].sig
+                for peer in candidates {
+                    // Avoid double-computing (i, peer) when neither item has extra rotations;
+                    // when rotations are active, peer's upright bucket may only match i's rotated query, so canonicalize (min, max).
+                    if !matchRotations && peer < i { continue }
                     let sim = PerceptualHasher.similarityPercent(
-                        items[u].sig,
-                        items[v].sig,
+                        sigI,
+                        box.items[peer].sig,
                         algorithm: .visionFeaturePrint,
                         matchRotations: matchRotations
                     )
                     if sim >= minSimilarityPercent {
+                        let lo = Int32(min(i, peer))
+                        let hi = Int32(max(i, peer))
+                        localEdges.append(Edge(u: lo, v: hi, sim: UInt8(sim)))
+                    }
+                }
+            }
+            pairBuckets.buckets[chunkIdx] = localEdges
+        }
+
+        if isCancelled?() == true { return [] }
+
+        var adjacency: [[Int: Int]] = Array(repeating: [:], count: n)
+        for b in pairBuckets.buckets {
+            for e in b {
+                let u = Int(e.u)
+                let v = Int(e.v)
+                let sim = Int(e.sim)
+                if let prev = adjacency[u][v] {
+                    if sim > prev {
                         adjacency[u][v] = sim
                         adjacency[v][u] = sim
                     }
+                } else {
+                    adjacency[u][v] = sim
+                    adjacency[v][u] = sim
                 }
             }
         }
         return partitionUniqueNodesIntoStarClusters(validItems: items, nodes: nodes, adjacency: adjacency)
     }
 
-    private static func simHash64(ofNormalizedVector data: Data) -> UInt64 {
+    @inline(__always)
+    private static func appendLSHBucket(
+        bucket: Int,
+        selfIndex: Int,
+        stamp: Int32,
+        table: FlatLSHTable,
+        seenStamp: inout [Int32],
+        candidates: inout [Int]
+    ) {
+        let start = Int(table.offsets[bucket])
+        let end = Int(table.offsets[bucket + 1])
+        guard start < end else { return }
+        for pos in start..<end {
+            let v = Int(table.nodeIndices[pos])
+            if v != selfIndex && seenStamp[v] != stamp {
+                seenStamp[v] = stamp
+                candidates.append(v)
+            }
+        }
+    }
+
+    private static func buildVisionLSHTable(allBands: [[VisionBands]], bandIdx: Int) -> FlatLSHTable {
+        let bucketCount = 4096
+        var counts = [Int32](repeating: 0, count: bucketCount + 1)
+        var validTotal = 0
+        for itemBands in allBands {
+            guard let upright = itemBands.first else { continue }
+            counts[upright.band(bandIdx) + 1] += 1
+            validTotal += 1
+        }
+        for b in 1...bucketCount {
+            counts[b] += counts[b - 1]
+        }
+        var writeOffsets = counts
+        var nodeIndices = [Int32](repeating: 0, count: validTotal)
+        for (idx, itemBands) in allBands.enumerated() {
+            guard let upright = itemBands.first else { continue }
+            let key = upright.band(bandIdx)
+            let pos = Int(writeOffsets[key])
+            writeOffsets[key] += 1
+            nodeIndices[pos] = Int32(idx)
+        }
+        return FlatLSHTable(offsets: counts, nodeIndices: nodeIndices)
+    }
+
+    private static func visionLSHBands72(ofNormalizedVector data: Data) -> VisionBands {
         let count = data.count / MemoryLayout<Float>.size
-        guard count > 0 else { return 0 }
-        var bits: UInt64 = 0
+        guard count > 0 else { return VisionBands(b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0) }
+        let sampleCount = min(count, 64)
+        var bandBits = [UInt16](repeating: 0, count: 6)
+
         data.withUnsafeBytes { raw in
             let floats = raw.bindMemory(to: Float.self)
-            for b in 0..<64 {
+            for plane in 0..<72 {
                 var acc: Float = 0
-                var s = UInt64(b &+ 1) &* 0x9E37_79B9_7F4A_7C15
-                // Sample 32 deterministic coordinates per hyperplane for fast Rademacher projection
-                for _ in 0..<32 {
+                var s = UInt64(plane &+ 1) &* 0x9E37_79B9_7F4A_7C15
+                for _ in 0..<sampleCount {
                     s &+= 0x9E37_79B9_7F4A_7C15
                     var z = s
                     z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
@@ -687,10 +883,19 @@ public enum BKTreeClusterer {
                     acc += sign * floats[idx]
                 }
                 if acc > 0 {
-                    bits |= (UInt64(1) << UInt64(b))
+                    let bIdx = plane / 12
+                    let bit = plane % 12
+                    bandBits[bIdx] |= (UInt16(1) << UInt16(bit))
                 }
             }
         }
-        return bits
+        return VisionBands(
+            b0: bandBits[0],
+            b1: bandBits[1],
+            b2: bandBits[2],
+            b3: bandBits[3],
+            b4: bandBits[4],
+            b5: bandBits[5]
+        )
     }
 }

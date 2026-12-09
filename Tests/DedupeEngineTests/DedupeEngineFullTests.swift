@@ -5,7 +5,7 @@ import Foundation
 import Testing
 @testable import DedupeEngine
 
-@Suite("DedupeEngine Full Pipeline")
+@Suite("DedupeEngine Full Pipeline", .serialized, .timeLimit(.minutes(1)))
 struct DedupeEngineFullTests {
 
     // MARK: - Helpers to synthesize real images in memory
@@ -576,7 +576,11 @@ struct DedupeEngineFullTests {
         ]
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
         writer.add(input)
-        writer.startWriting()
+        guard writer.startWriting() else {
+            throw writer.error ?? NSError(domain: "DedupeEngineTests", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "AVAssetWriter failed to start writing",
+            ])
+        }
         writer.startSession(atSourceTime: .zero)
 
         let sceneData = try makeScenePNGAndJPEG(rotated90: rotated90, distinctScene: distinctScene).png
@@ -584,7 +588,19 @@ struct DedupeEngineFullTests {
         let cgImg = try #require(nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil))
 
         for frame in 0..<12 {
+            let deadline = ContinuousClock.now + .seconds(5)
             while !input.isReadyForMoreMediaData {
+                if writer.status != .writing {
+                    throw writer.error ?? NSError(domain: "DedupeEngineTests", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: "AVAssetWriter stopped accepting media (status=\(writer.status.rawValue))",
+                    ])
+                }
+                if ContinuousClock.now >= deadline {
+                    writer.cancelWriting()
+                    throw NSError(domain: "DedupeEngineTests", code: 4, userInfo: [
+                        NSLocalizedDescriptionKey: "Timed out waiting for AVAssetWriterInput readiness",
+                    ])
+                }
                 try await Task.sleep(for: .milliseconds(5))
             }
             var pbOut: CVPixelBuffer?
@@ -605,10 +621,263 @@ struct DedupeEngineFullTests {
             }
             CVPixelBufferUnlockBaseAddress(pb, [])
             let time = CMTime(value: CMTimeValue(frame), timescale: 10)
-            adaptor.append(pb, withPresentationTime: time)
+            guard adaptor.append(pb, withPresentationTime: time) else {
+                throw writer.error ?? NSError(domain: "DedupeEngineTests", code: 5, userInfo: [
+                    NSLocalizedDescriptionKey: "AVAssetWriterInputPixelBufferAdaptor append failed",
+                ])
+            }
         }
 
         input.markAsFinished()
         await writer.finishWriting()
+        if writer.status != .completed {
+            throw writer.error ?? NSError(domain: "DedupeEngineTests", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "AVAssetWriter failed to complete: status=\(writer.status.rawValue)",
+            ])
+        }
+    }
+
+    @Test("PhotoKit callback evaluator never strands continuations on terminal degraded iCloud, error, or cancelled callbacks")
+    func photoKitCallbackDispositionPreventsScanHang() {
+        // 1. iCloud-only item with network disallowed and nil image (PhotoKit delivers degraded=true once and stops)
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: false,
+                imageWidth: 0,
+                imageHeight: 0,
+                isDegraded: true,
+                isCancelled: false,
+                hasError: false,
+                isInCloud: true,
+                allowNetworkAccess: false
+            ) == .skipICloud
+        )
+
+        // 2. iCloud-only item with network disallowed and tiny 64px micro-thumb -> skipICloud rather than poisoning hash cache
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: true,
+                imageWidth: 64,
+                imageHeight: 48,
+                isDegraded: true,
+                isCancelled: false,
+                hasError: true,
+                isInCloud: true,
+                allowNetworkAccess: false
+            ) == .skipICloud
+        )
+
+        // 3. iCloud-only item with network disallowed but valid 512x384 local synced preview -> hash local preview immediately
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: true,
+                imageWidth: 512,
+                imageHeight: 384,
+                isDegraded: true,
+                isCancelled: false,
+                hasError: false,
+                isInCloud: true,
+                allowNetworkAccess: false
+            ) == .useImage
+        )
+
+        // 4. Cancelled degraded callback -> must terminate immediately
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: true,
+                imageWidth: 512,
+                imageHeight: 512,
+                isDegraded: true,
+                isCancelled: true,
+                hasError: false,
+                isInCloud: false,
+                allowNetworkAccess: true
+            ) == .skipICloud
+        )
+
+        // 5. Local corrupt asset where PhotoKit emits degraded=true + error + nil image -> failCorrupt immediately
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: false,
+                imageWidth: 0,
+                imageHeight: 0,
+                isDegraded: true,
+                isCancelled: false,
+                hasError: true,
+                isInCloud: false,
+                allowNetworkAccess: true
+            ) == .failCorrupt
+        )
+
+        // 6. Normal two-stage local PhotoKit delivery: opportunistic degraded preview with no error/cloud block waits for HQ
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: true,
+                imageWidth: 120,
+                imageHeight: 90,
+                isDegraded: true,
+                isCancelled: false,
+                hasError: false,
+                isInCloud: false,
+                allowNetworkAccess: false
+            ) == .waitForHighQuality
+        )
+
+        // 7. Final non-degraded callback uses image
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: true,
+                imageWidth: 512,
+                imageHeight: 384,
+                isDegraded: false,
+                isCancelled: false,
+                hasError: false,
+                isInCloud: false,
+                allowNetworkAccess: false
+            ) == .useImage
+        )
+    }
+
+    @Test("HashCacheStore merges legacy WAL and v1.0.0 6-column SQLite caches even when destination database already exists")
+    func legacyCacheAttachMergeMigration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cache-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Create a WAL-mode legacy PhotosDedupe database with live rows
+        let legacy11Dir = root.appendingPathComponent("PhotosDedupe", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy11Dir, withIntermediateDirectories: true)
+        let legacy11URL = legacy11Dir.appendingPathComponent("hash_cache_v1.sqlite")
+        do {
+            let legacyStore = try HashCacheStore(databaseURL: legacy11URL)
+            let sig = ImageSignature(pHashes: [0x1122_3344_5566_7788], dHashes: [0x99AA_BBCC_DDEE_FF00], wHashes: [0x1234_5678_9ABC_DEF0], isCorrupt: false)
+            try await legacyStore.upsert(
+                assetID: "legacy-wal-asset-1",
+                modificationTimestamp: 1700000000.0,
+                byteSize: 4096,
+                pixelWidth: 4032,
+                pixelHeight: 3024,
+                filename: "IMG_0001.HEIC",
+                uti: "public.heic",
+                partialSHA256: nil,
+                fullSHA256: "abc123sha",
+                signature: sig
+            )
+        }
+
+        // 2. Create a destination apple-photos-dedupe DB that ALREADY exists with a different row (simulating early launch)
+        let destDir = root.appendingPathComponent("apple-photos-dedupe", isDirectory: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destURL = destDir.appendingPathComponent("hash_cache_v1.sqlite")
+        let destStore = try HashCacheStore(databaseURL: destURL)
+        let existingSig = ImageSignature(pHashes: [0xAAAA_BBBB_CCCC_DDDD], dHashes: [1], wHashes: [2], isCorrupt: false)
+        try await destStore.upsert(
+            assetID: "existing-dest-asset",
+            modificationTimestamp: 1700000500.0,
+            byteSize: 8192,
+            pixelWidth: 8064,
+            pixelHeight: 6048,
+            filename: "IMG_9999.DNG",
+            uti: "com.adobe.raw-image",
+            partialSHA256: nil,
+            fullSHA256: nil,
+            signature: existingSig
+        )
+
+        // 3. Import legacy WAL DB and verify both existing and legacy rows are present, then legacy DB is archived
+        let importedCount = try await destStore.importLegacyCacheIfPresent(from: legacy11URL)
+        #expect(importedCount == 1)
+        let all = try await destStore.loadAll()
+        #expect(all.count == 2)
+        #expect(all["legacy-wal-asset-1"]?.pixelWidth == 4032)
+        #expect(all["legacy-wal-asset-1"]?.filename == "IMG_0001.HEIC")
+        #expect(all["legacy-wal-asset-1"]?.signature?.pHashes.first == 0x1122_3344_5566_7788)
+        #expect(all["existing-dest-asset"]?.pixelWidth == 8064)
+        #expect(!FileManager.default.fileExists(atPath: legacy11URL.path))
+
+        // Calling import a second time is an idempotent no-op
+        let secondCount = try await destStore.importLegacyCacheIfPresent(from: legacy11URL)
+        #expect(secondCount == 0)
+    }
+
+    @Test("BKTreeClusterer large-scale (> 2,500 items) Vision multi-probe LSH recovers rotated 92% cosine duplicates and honors cancellation")
+    func largeScaleVisionLSHRecallAndCancellation() {
+        let dim = 128
+        var rng: UInt64 = 0xCAFE_BABE_1234_5678
+        func nextGaussianApprox() -> Float {
+            var sum: Float = 0
+            for _ in 0..<4 {
+                rng &+= 0x9E37_79B9_7F4A_7C15
+                var z = rng
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                z ^= (z >> 31)
+                sum += Float(z & 0xFFFF) / 65535.0 - 0.5
+            }
+            return sum
+        }
+        func makeUnitData(_ vec: [Float]) -> Data {
+            var normSq: Float = 0
+            for x in vec { normSq += x * x }
+            let inv = 1.0 / max(1e-6, sqrt(normSq))
+            let unit = vec.map { $0 * inv }
+            return unit.withUnsafeBufferPointer { Data(buffer: $0) }
+        }
+        func randomUnitVector() -> [Float] {
+            var v = (0..<dim).map { _ in nextGaussianApprox() }
+            var normSq: Float = 0
+            for x in v { normSq += x * x }
+            let inv = 1.0 / max(1e-6, sqrt(normSq))
+            for i in 0..<dim { v[i] *= inv }
+            return v
+        }
+
+        let total = 2_600
+        var items: [(id: String, sig: ImageSignature)] = []
+        items.reserveCapacity(total + 1)
+
+        var baseVec: [Float] = []
+        for i in 0..<total {
+            let u0 = randomUnitVector()
+            if i == 42 { baseVec = u0 }
+            let prints = [makeUnitData(u0), makeUnitData(randomUnitVector()), makeUnitData(randomUnitVector()), makeUnitData(randomUnitVector())]
+            items.append(("vis-\(i)", ImageSignature(pHashes: [], dHashes: [], wHashes: [], visionPrints: prints, isCorrupt: false)))
+        }
+
+        // Plant a rotated ~94% cosine duplicate of vis-42 placed in orientation slot 2 (180 degrees)
+        let noise = randomUnitVector()
+        var perturbed = [Float](repeating: 0, count: dim)
+        for k in 0..<dim {
+            perturbed[k] = 0.94 * baseVec[k] + 0.34 * noise[k]
+        }
+        let rotatedPrints = [
+            makeUnitData(randomUnitVector()),
+            makeUnitData(randomUnitVector()),
+            makeUnitData(perturbed),
+            makeUnitData(randomUnitVector()),
+        ]
+        // Note: symmetric Vision similarity compares printsA[0] against printsB[0..3] AND printsB[0] against printsA[0..3]!
+        // When an image is rotated 180°, its upright slot printsB[0] equals the 180°-rotated view of A (which is A's slot 2),
+        // AND B's slot 2 equals A's upright slot printsA[0]! So putting perturbed in rotatedPrints[2] matches printsA[0] vs rotatedPrints[2].
+        items.append(("vis-42-rot180", ImageSignature(pHashes: [], dHashes: [], wHashes: [], visionPrints: rotatedPrints, isCorrupt: false)))
+
+        // Cancellation callback must abort immediately
+        let cancelled = BKTreeClusterer.cluster(
+            items: items,
+            algorithm: .visionFeaturePrint,
+            minSimilarityPercent: 90,
+            matchRotations: true,
+            isCancelled: { true }
+        )
+        #expect(cancelled.isEmpty)
+
+        let clusters = BKTreeClusterer.cluster(
+            items: items,
+            algorithm: .visionFeaturePrint,
+            minSimilarityPercent: 90,
+            matchRotations: true
+        )
+        let matched = clusters.contains { Set($0.memberIDs).isSuperset(of: ["vis-42", "vis-42-rot180"]) }
+        #expect(matched)
     }
 }
