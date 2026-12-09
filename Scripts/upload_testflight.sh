@@ -14,7 +14,7 @@ if [[ -f "${APPLE_KEYS_DIR}/apple-signing.env" ]]; then
   source "${APPLE_KEYS_DIR}/apple-signing.env"
 fi
 
-APP_NAME=${APP_NAME:-PhotosDedupe}
+APP_NAME=${APP_NAME:-apple-photos-dedupe}
 SOURCE_TARGET_DIR=${SOURCE_TARGET_DIR:-ApplePhotosDedupe}
 BUNDLE_ID=${BUNDLE_ID:-com.cwmoriarty.apple-photos-dedupe}
 TEAM_ID=${TEAM_ID:-H6PKD5RFCR}
@@ -50,8 +50,8 @@ cat > "$TF_DIR/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>\$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
-    <key>NSPhotoLibraryUsageDescription</key><string>PhotosDedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
-    <key>NSPhotoLibraryAddUsageDescription</key><string>PhotosDedupe creates and updates the Review Duplicates album in Apple Photos.</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>apple-photos-dedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>apple-photos-dedupe creates and updates the Review Duplicates album in Apple Photos.</string>
 </dict>
 </plist>
 PLIST

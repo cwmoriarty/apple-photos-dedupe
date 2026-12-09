@@ -11,7 +11,7 @@ apple-photos-dedupe is a native macOS app (`macOS 15+`) that finds exact and nea
 Install with Homebrew:
 
 ```bash
-brew install --cask cwmoriarty/tap/photos-dedupe
+brew install --cask cwmoriarty/tap/apple-photos-dedupe
 ```
 
 > [!NOTE]
@@ -19,8 +19,8 @@ brew install --cask cwmoriarty/tap/photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`PhotosDedupe-1.0.1.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **PhotosDedupe** into **Applications**.
-2. Open **PhotosDedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
+1. Download **`apple-photos-dedupe-1.0.2.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
 3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, clicking **Skip** on any photo you want to keep too, or opening **Loupe Compare**), then click **Stage to Album**.
 4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
 
@@ -84,29 +84,34 @@ $$d_{\mathrm{sym}}(A, B) = \min\!\left(\min_{r \in C_4} \mathrm{popcount}\!\left
 
 $$s(A, B) = \mathrm{round}\!\left(\frac{64 - d_{\mathrm{sym}}(A, B)}{64} \times 100\right)$$
 
-### 3. Metric BK-Tree Indexing and Star-Pivot Partitioning (`BKTreeClusterer`)
+### 3. Pigeonhole Multi-Index Hashing and Star-Pivot Partitioning (`BKTreeClusterer`)
 
-Once $N$ items are hashed, grouping them requires two choices: how to find pairs within Hamming radius $r$ without $O(N^2)$ comparisons on every UI slider drag, and how to turn pairwise edges into clusters without collapsing continuous photo bursts.
+Once $N$ items are hashed, grouping them at library scale ($N \ge 400{,}000$) presents three algorithmic problems:
 
-#### BK-Tree Triangle-Inequality Pruning
+1. **Why naive BK-trees degenerate on `64`-bit Hamming spaces**: Distances between random `64`-bit hashes follow $\mathrm{Binomial}(64, 0.5)$ ($\mu = 32, \, \sigma = 4$). At radius $r = 5\text{–}7$ bits, the triangle-inequality band $[32 - r, \, 32 + r]$ covers $80\%\text{–}92\%$ of all branches, collapsing a BK-tree back toward $O(N^2)$ pointer chasing.
+2. **Degenerate identical-hash cliques**: Large libraries contain thousands of dark, blank, or identical-hash images; building a naive pairwise adjacency graph over $M = 5{,}000$ identical hashes creates an $O(M^2)$ clique (`25M` edges).
+3. **Transitive single-linkage burst chaining**: Standard `Union-Find` connected components chain sequential burst photos $P_0, P_1, \dots, P_k$ into one giant cluster even when $d(P_0, P_k) \gg r$.
 
-Hamming distance on `{0, 1}^64` is a metric: it is non-negative, symmetric, zero iff $x = y$, and obeys the triangle inequality $d(x, z) \le d(x, y) + d(y, z)$. A **BK-tree** stores canonical `0°` hashes at nodes where each child edge is labeled by its exact integer Hamming distance $w \in \{1, \dots, 64\}$ to the parent.
+#### Exact Pigeonhole Multi-Index Hashing (MIH)
 
-When querying a hash $q$ with maximum allowed bit distance $r$, if the current node $u$ has distance $d = d(q, u)$, any descendant $z$ in a subtree at edge weight $w = d(u, \text{child})$ satisfies $|d - w| \le d(q, z)$ by the reverse triangle inequality. The search therefore prunes every child branch outside the closed interval:
+First, items sharing identical canonical hash tuples collapse into a single `UniqueNode`, turning a `5,000`-item identical-hash clique into one $O(1)$ node.
 
-$$w \in [\max(0, \, d - r), \; d + r]$$
+Next, `apple-photos-dedupe` partitions each `64`-bit hash into $m$ disjoint bit blocks ($m = 4$ blocks of `16` bits for $r \le 7$; $m = 5$ blocks of `13/12` bits for $r \in \{8, 9\}$) stored in flat contiguous Compressed Sparse Row (CSR) arrays (`65,536` buckets per `16`-bit table, averaging ~`6` items per bucket at $N = 400{,}000$). By the **Pigeonhole Principle**, if two `64`-bit integers differ in at most $r$ bits, at least one of the $m$ disjoint blocks differs in at most:
 
-For tight duplicate thresholds ($88\%\text{–}100\%$, i.e., $r \le 7$ bits out of `64`), only a small fraction of tree branches are visited, enabling live off-main-thread re-clustering as you drag the similarity slider.
+$$k = \left\lfloor \frac{r}{m} \right\rfloor \text{ bits}$$
+
+- For $r \le 3$ ($95\%\text{–}100\%$): $k = 0$ (`4` direct array lookups per hash).
+- For $4 \le r \le 7$ ($89\%\text{–}94\%$): $k = 1$ (`1 + 16 = 17` direct array lookups per block $\times 4$ blocks).
+
+Because each table is read-only and stores `UInt64` hashes contiguously alongside node indices, `DispatchQueue.concurrentPerform` queries all unique nodes in parallel across CPU cores with L1/L2 cache locality (`400,000` items cluster in under `1` second at `92%` with `90°` rotations). For `Apple Vision` libraries larger than `2,500` items, `64`-bit Rademacher SimHash projections feed the same MIH pre-filter before verifying exact `vDSP_dotpr` cosine similarity.
 
 #### Star-Pivot Graph Partitioning vs. Single-Linkage `Union-Find`
 
-A common bug in duplicate finders is clustering the threshold graph $G_\tau = (V, E_\tau)$ using connected components (`Disjoint-Set` / `Union-Find`). Connected components compute the **transitive closure** of similarity: in a panning or burst sequence $P_0, P_1, \dots, P_k$ where each adjacent pair differs by $5$ bits ($92\%$ similar) while $P_0$ and $P_k$ differ by $28$ bits ($56\%$ similar), `Union-Find` merges all $k + 1$ distinct shots into one giant cluster and stages $k$ of them as duplicates.
+After exact MIH edges form the threshold graph $G_\tau = (V, E_\tau)$, `apple-photos-dedupe` partitions every connected component of size $\ge 3$ into **star subgraphs**:
 
-PhotosDedupe prevents transitive drift by partitioning each connected component of size $\ge 3$ into **star subgraphs**:
-
-1. Among unassigned vertices in the component, select the medoid/hub vertex $p^*$ with maximum unassigned degree $\deg(p^*)$ (tie-broken by highest sum of incident edge similarities $\sum_{v} s(p^*, v)$).
+1. Among unassigned unique nodes in the component, select the hub vertex $p^*$ with maximum unassigned neighbor weight $\sum_{v} |\mathrm{members}(v)|$ (tie-broken by highest sum of incident edge similarities $\sum_{v} s(p^*, v)$).
 2. Form a cluster containing $p^*$ and only those unassigned neighbors $v$ with a direct edge $(p^*, v) \in E_\tau$ (so $s(p^*, v) \ge \tau$ for every member), recording the cluster similarity as $\min_{v} s(p^*, v)$.
-3. Mark those vertices assigned and repeat on any remaining unassigned vertices in the component until fewer than two remain.
+3. Mark those nodes assigned and repeat until fewer than two unassigned nodes remain, then expand each unique node back to all underlying item IDs.
 
 Every non-pivot item in a cluster is guaranteed to be within the threshold directly of the cluster's anchor, bounding the maximum pairwise Hamming diameter of any cluster to at most $2r$ instead of $k \cdot r$.
 
@@ -114,7 +119,7 @@ Every non-pivot item in a cluster is guaranteed to be within the threshold direc
 
 Decoding entire video streams in software is prohibitively expensive. Tier 3 exploits container metadata and `VideoToolbox` hardware decode:
 
-1. **Duration tolerance pre-filter**: Pairs $(A, B)$ are rejected in $O(1)$ time unless $|T_A - T_B| \le \max(1.5\text{ s}, \, 0.08 \max(T_A, T_B))$.
+1. **Duration-sorted sliding window ($O(V \log V + K)$)**: Videos are sorted by duration $T$ ascending, and each outer item $A$ breaks its inner scan as soon as $T_B > \max(T_A + 1.5\text{ s}, \, T_A / 0.92)$, avoiding $O(V^2)$ pairwise checks on large video collections.
 2. **Normalized keyframe sampling**: `AVAssetImageGenerator` extracts orientation-corrected `512 px` frames at $t \in \{0.15T, \, 0.50T, \, 0.85T\}$ (deliberately avoiding $t = 0$, which is often a black fade-in frame) and computes all four dihedral `64`-bit `pHash` values per frame.
 3. **Whole-clip rotational alignment**: Similarity averages bit agreement across all `192` bits (`3 × 64`) while enforcing a **single consistent rotation** $r \in C_4$ across all three timestamps so frame 1 at `90°` cannot spuriously combine with frame 2 at `270°`.
 
@@ -130,13 +135,13 @@ $$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text
 ### 6. Systems Concurrency and SQLite WAL Persistence
 
 - **Bounded sliding-window task pool**: `PhotoLibraryScanner` launches at most $W = \min(8, \text{activeProcessorCount})$ concurrent child tasks in a structured `withThrowingTaskGroup`, enqueuing index $i + W$ only as task $i$ finishes. Peak decode memory scales as $O(W)$ rather than $O(N)$, and UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
-- **SQLite Write-Ahead Logging (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) with pre-compiled `sqlite3_stmt` handles (`sqlite3_reset` + `sqlite3_clear_bindings`) and `250`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache lookups validate `(asset_id, mod_timestamp, byte_size)` and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
+- **SQLite Write-Ahead Logging (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) with single-query bulk startup loading (`loadAll()`), pre-compiled `sqlite3_stmt` handles, and `250`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache lookups validate `(asset_id, mod_timestamp, byte_size)` and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
 
 ## Privacy and Security
 
 - Runs inside the **macOS App Sandbox** with zero network client or server entitlements, zero telemetry, and zero third-party dependencies.
 - **Allow iCloud downloads** is off by default so Macs using *Optimize Mac Storage* skip iCloud-only items without downloading originals. If you turn it on, macOS PhotoKit (`photolibraryd`) may fetch your own iCloud Photos originals from Apple during a scan.
-- Hashes are cached locally in `~/Library/Containers/com.cwmoriarty.apple-photos-dedupe/Data/Library/Application Support/PhotosDedupe/hash_cache_v1.sqlite` (SQLite WAL mode) so repeat scans only process new or edited items.
+- Hashes are cached locally in `~/Library/Containers/com.cwmoriarty.apple-photos-dedupe/Data/Library/Application Support/apple-photos-dedupe/hash_cache_v1.sqlite` (SQLite WAL mode) so repeat scans only process new or edited items.
 
 See [SPEC.md](SPEC.md) for architecture details.
 

@@ -36,7 +36,7 @@ struct ApplePhotosDedupeApp: App {
     @State private var viewModel = ScanViewModel()
 
     var body: some Scene {
-        WindowGroup("PhotosDedupe") {
+        WindowGroup("apple-photos-dedupe") {
             MainWorkspaceView(viewModel: viewModel)
                 .frame(minWidth: 1040, minHeight: 680)
                 .tint(EcosystemPalette.accent)
@@ -427,7 +427,11 @@ struct DetailColumnContainerView: View {
         VStack(spacing: 0) {
             if let progress = viewModel.progress, viewModel.isScanning {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(spacing: 8) {
+                        if progress.total == 0 || progress.completed >= progress.total {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
                         Text(progress.phase)
                             .font(.caption)
                             .lineLimit(1)
@@ -437,8 +441,17 @@ struct DetailColumnContainerView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
+                        Button("Stop") {
+                            viewModel.cancelScan()
+                        }
+                        .controlSize(.mini)
                     }
-                    ProgressView(value: progress.fraction)
+                    if progress.total > 0 && progress.completed < progress.total {
+                        ProgressView(value: progress.fraction)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    }
                 }
                 .padding(12)
                 .background(Color(nsColor: .windowBackgroundColor))
@@ -515,28 +528,30 @@ struct EmptyScanLandingView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Image(systemName: "photo.stack")
+            Image(systemName: viewModel.hasCompletedScan ? "checkmark.circle" : "photo.stack")
                 .font(.system(size: 42, weight: .regular))
                 .foregroundStyle(EcosystemPalette.accent)
 
-            Text(viewModel.sourceMode == .photosLibrary ? "Ready to scan Apple Photos" : "Ready to scan a local folder")
-                .font(.title2.weight(.medium))
-
             Text(
-                viewModel.sourceMode == .photosLibrary
-                    ? "Scans locally on your Mac, keeps the highest-quality photo in each group, and stages duplicates into the \"\(PhotoAlbumStager.defaultAlbumTitle)\" album."
-                    : "Scans images and videos locally in your selected folder and keeps at least one intact original in every group."
+                viewModel.hasCompletedScan
+                    ? "Scan complete — no duplicates found"
+                    : (viewModel.sourceMode == .photosLibrary ? "Ready to scan Apple Photos" : "Ready to scan a local folder")
             )
-            .font(.body)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 460)
+            .font(.title2.weight(.medium))
+
+            Text(landingDescription)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 480)
 
             Button {
                 viewModel.startScan()
             } label: {
                 Label(
-                    viewModel.sourceMode == .photosLibrary ? "Scan Apple Photos" : "Choose Folder and Scan",
+                    viewModel.hasCompletedScan
+                        ? "Scan Again"
+                        : (viewModel.sourceMode == .photosLibrary ? "Scan Apple Photos" : "Choose Folder and Scan"),
                     systemImage: "magnifyingglass"
                 )
                 .padding(.horizontal, 8)
@@ -547,6 +562,18 @@ struct EmptyScanLandingView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(32)
+    }
+
+    private var landingDescription: String {
+        if viewModel.hasCompletedScan {
+            if viewModel.skippedICloudCount > 0 {
+                return "Scanned \(viewModel.scannedAssetCount) items (\(viewModel.skippedICloudCount) iCloud-only items skipped). Turn on Allow iCloud downloads in the sidebar or lower the similarity slider to inspect more matches."
+            }
+            return "Scanned \(viewModel.scannedAssetCount) items at \(Int(viewModel.similarity.rounded()))% similarity. Try lowering the similarity slider in the sidebar to check looser matches."
+        }
+        return viewModel.sourceMode == .photosLibrary
+            ? "Scans locally on your Mac, keeps the highest-quality photo in each group, and stages duplicates into the \"\(PhotoAlbumStager.defaultAlbumTitle)\" album."
+            : "Scans images and videos locally in your selected folder and keeps at least one intact original in every group."
     }
 }
 

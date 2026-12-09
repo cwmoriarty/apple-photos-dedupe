@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build universal (arm64 + x86_64) ApplePhotosDedupe.app, sign with Developer ID,
+# Build universal (arm64 + x86_64) apple-photos-dedupe.app, sign with Developer ID,
 # notarize & staple via App Store Connect API key, and output dist/ ZIP + DMG.
 set -euo pipefail
 
@@ -14,7 +14,7 @@ if [[ -f "${APPLE_KEYS_DIR}/apple-signing.env" ]]; then
   source "${APPLE_KEYS_DIR}/apple-signing.env"
 fi
 
-APP_NAME=${APP_NAME:-PhotosDedupe}
+APP_NAME=${APP_NAME:-apple-photos-dedupe}
 BUNDLE_ID=${BUNDLE_ID:-com.cwmoriarty.apple-photos-dedupe}
 ARCHES=${ARCHES:-"arm64 x86_64"}
 DIST_DIR="$ROOT/dist"

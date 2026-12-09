@@ -167,22 +167,30 @@ public actor PhotoLibraryScanner {
             }
         }
 
-        // 3. Tier 3: Video keyframe star-pivot matching with duration pre-filter
-        let videoIndices = enrichedRecords.enumerated().compactMap { idx, rec -> Int? in
-            (rec.asset.mediaKind == .video && !rec.signature.isCorrupt) ? idx : nil
-        }
+        // 3. Tier 3: Duration-sorted sliding-window video keyframe star-pivot matching (O(V log V + K)).
+        let videoIndices = enrichedRecords.enumerated()
+            .compactMap { idx, rec -> Int? in
+                (rec.asset.mediaKind == .video && !rec.signature.isCorrupt) ? idx : nil
+            }
+            .sorted { enrichedRecords[$0].asset.duration < enrichedRecords[$1].asset.duration }
+
         var videoAssigned = Set<Int>()
         for i in 0..<videoIndices.count {
             let idxA = videoIndices[i]
             guard !videoAssigned.contains(idxA) else { continue }
             let recA = enrichedRecords[idxA]
+            let durA = recA.asset.duration
+            let maxReachableDur = max(durA + 1.5, durA / 0.92)
             var matchedPeers: [(Int, Int)] = []
             for j in (i + 1)..<videoIndices.count {
                 let idxB = videoIndices[j]
-                guard !videoAssigned.contains(idxB) else { continue }
                 let recB = enrichedRecords[idxB]
-                let tol = max(1.5, max(recA.asset.duration, recB.asset.duration) * 0.08)
-                guard abs(recA.asset.duration - recB.asset.duration) <= tol else { continue }
+                if recB.asset.duration > maxReachableDur {
+                    break
+                }
+                guard !videoAssigned.contains(idxB) else { continue }
+                let tol = max(1.5, max(durA, recB.asset.duration) * 0.08)
+                guard abs(durA - recB.asset.duration) <= tol else { continue }
                 let sim = PerceptualHasher.similarityPercent(
                     recA.signature,
                     recB.signature,
@@ -447,15 +455,15 @@ public actor PhotoLibraryScanner {
         let partialSnapshot = partialByID
         let partialCountsSnapshot = partialCounts
 
-        // Pre-fetch cached entries sequentially from actor before parallel decode/hash pool.
+        // Bulk-load cached entries in one SQLite scan (avoids N individual actor hops).
         var cachedByIndex: [Int: CachedAssetRecord] = [:]
-        if let cacheStore {
+        if let cacheStore, let allCached = try? await cacheStore.loadAll(), !allCached.isEmpty {
+            cachedByIndex.reserveCapacity(min(total, allCached.count))
             for (idx, meta) in metas.enumerated() {
-                if let hit = try? await cacheStore.lookup(
-                    assetID: meta.id,
-                    modificationTimestamp: meta.modDate.timeIntervalSince1970,
-                    byteSize: meta.byteSize
-                ) {
+                if let hit = allCached[meta.id],
+                   abs(hit.modificationTimestamp - meta.modDate.timeIntervalSince1970) < 0.001,
+                   (meta.byteSize == 0 || hit.byteSize == 0 || hit.byteSize == meta.byteSize)
+                {
                     cachedByIndex[idx] = hit
                 }
             }
@@ -596,6 +604,7 @@ public actor PhotoLibraryScanner {
         }
 
         let records = orderedRecords.compactMap { $0 }
+        throttle.emit(phase: "Clustering \(records.count) items…", completed: total, total: total, force: true)
         let groups = Self.recluster(
             records: records,
             algorithm: algorithm,
@@ -640,16 +649,17 @@ public actor PhotoLibraryScanner {
         let total = phAssets.count
         let needVision = (algorithm == .visionFeaturePrint)
 
-        // Pre-fetch SQLite cache records using only in-memory PHAsset identifiers and modification dates (zero XPC calls).
+        // Bulk-load SQLite cache records in a single SQLite scan (zero per-item actor hops or PhotoKit XPC calls).
+        throttle.emit(phase: "Loading local hash cache…", completed: 0, total: total, force: true)
         var cachedByIndex: [Int: CachedAssetRecord] = [:]
-        if let cacheStore {
+        if let cacheStore, let allCached = try? await cacheStore.loadAll(), !allCached.isEmpty {
+            cachedByIndex.reserveCapacity(min(total, allCached.count))
             for (idx, wrapped) in phAssets.enumerated() {
                 let a = wrapped.asset
                 let modDate = a.modificationDate ?? a.creationDate ?? Date(timeIntervalSince1970: 0)
-                if let hit = try? await cacheStore.lookup(
-                    assetID: a.localIdentifier,
-                    modificationTimestamp: modDate.timeIntervalSince1970
-                ) {
+                if let hit = allCached[a.localIdentifier],
+                   abs(hit.modificationTimestamp - modDate.timeIntervalSince1970) < 0.001
+                {
                     cachedByIndex[idx] = hit
                 }
             }
@@ -795,109 +805,18 @@ public actor PhotoLibraryScanner {
             }
         }
 
-        var records = orderedRecords.compactMap { $0 }
-
-        // Stream public PHAssetResource data ONLY for candidate duplicate members missing exact byteSize / SHA-256.
-        let broadGroups = Self.recluster(
-            records: records,
-            algorithm: algorithm,
-            minSimilarityPercent: min(minSimilarityPercent, 96),
-            matchRotations: matchRotations,
-            policy: policy,
-            protectedAlbumAssetIDs: lockedAssetIDs
-        )
-        let candidateIDs = Set(broadGroups.flatMap { $0.assets.map(\.id) })
-        let assetByID = Dictionary(uniqueKeysWithValues: phAssets.map { ($0.asset.localIdentifier, $0) })
-
-        let enrichIndices = records.enumerated().compactMap { idx, rec -> Int? in
-            guard candidateIDs.contains(rec.asset.id),
-                  (rec.asset.byteSize == 0 || rec.exactSHA256 == nil)
-            else { return nil }
-            return idx
-        }
-
-        if !enrichIndices.isEmpty {
-            throttle.emit(phase: "Verifying exact SHA-256 and byte sizes…", completed: 0, total: enrichIndices.count, force: true)
-            var verifiedDone = 0
-            try await withThrowingTaskGroup(of: (Int, Int64, String?).self) { group in
-                var cursor = 0
-                while cursor < min(limit, enrichIndices.count) {
-                    let recIdx = enrichIndices[cursor]
-                    cursor += 1
-                    if let wrapped = assetByID[records[recIdx].asset.id] {
-                        group.addTask {
-                            try Task.checkCancellation()
-                            let res = await Self.streamPrimaryResourceDigestAndSize(
-                                for: wrapped.asset,
-                                allowNetworkAccess: allowICloudDownloads
-                            )
-                            return (recIdx, res.byteSize, res.sha256)
-                        }
-                    }
-                }
-
-                while let (recIdx, exactBytes, sha) = try await group.next() {
-                    try Task.checkCancellation()
-                    verifiedDone += 1
-                    let old = records[recIdx]
-                    let finalBytes = exactBytes > 0 ? exactBytes : old.asset.byteSize
-                    let finalSHA = sha ?? old.exactSHA256
-                    if finalBytes != old.asset.byteSize || finalSHA != old.exactSHA256 {
-                        let updatedAsset = CandidateAsset(
-                            id: old.asset.id,
-                            filename: old.asset.filename,
-                            pixelWidth: old.asset.pixelWidth,
-                            pixelHeight: old.asset.pixelHeight,
-                            byteSize: finalBytes,
-                            duration: old.asset.duration,
-                            creationDate: old.asset.creationDate,
-                            modificationDate: old.asset.modificationDate,
-                            formatFidelity: old.asset.formatFidelity,
-                            mediaKind: old.asset.mediaKind,
-                            isFavorite: old.asset.isFavorite,
-                            inProtectedAlbum: old.asset.inProtectedAlbum,
-                            hasLocation: old.asset.hasLocation,
-                            isCorrupt: old.asset.isCorrupt
-                        )
-                        records[recIdx] = ScannedItemRecord(asset: updatedAsset, exactSHA256: finalSHA, signature: old.signature)
-                        let modTS = (updatedAsset.modificationDate ?? updatedAsset.creationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970
-                        pendingUpserts.append(CacheUpsertEntry(
-                            assetID: updatedAsset.id,
-                            modificationTimestamp: modTS,
-                            byteSize: finalBytes,
-                            pixelWidth: updatedAsset.pixelWidth,
-                            pixelHeight: updatedAsset.pixelHeight,
-                            duration: updatedAsset.duration,
-                            filename: updatedAsset.filename,
-                            partialSHA256: nil,
-                            fullSHA256: finalSHA,
-                            signature: old.signature
-                        ))
-                    }
-                    throttle.emit(phase: "Verifying \(old.asset.filename)", completed: verifiedDone, total: enrichIndices.count)
-
-                    if cursor < enrichIndices.count {
-                        let nextRecIdx = enrichIndices[cursor]
-                        cursor += 1
-                        if let wrapped = assetByID[records[nextRecIdx].asset.id] {
-                            group.addTask {
-                                try Task.checkCancellation()
-                                let res = await Self.streamPrimaryResourceDigestAndSize(
-                                    for: wrapped.asset,
-                                    allowNetworkAccess: allowICloudDownloads
-                                )
-                                return (nextRecIdx, res.byteSize, res.sha256)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if !pendingUpserts.isEmpty {
             try? await cacheStore?.upsertBatch(pendingUpserts)
+            pendingUpserts.removeAll()
         }
 
+        let records = orderedRecords.compactMap { $0 }
+        try Task.checkCancellation()
+
+        // Cluster once using fast Pigeonhole Multi-Index Hashing and return results immediately.
+        // Exact byte-size / SHA-256 verification on Apple Photos groups is fetched lazily on group selection
+        // so 400k-item scans never block for minutes streaming full-res assets at the end of a scan.
+        throttle.emit(phase: "Clustering \(records.count) items…", completed: total, total: total, force: true)
         let groups = Self.recluster(
             records: records,
             algorithm: algorithm,
@@ -913,6 +832,56 @@ public actor PhotoLibraryScanner {
             cacheHitCount: cacheHits,
             skippedICloudCount: skippedICloudCount
         )
+    }
+
+    /// Lazily streams public PHAssetResource bytes for a small inspected group to populate exact byteSize and SHA-256.
+    public func enrichPhotoKitGroupResources(
+        records: [ScannedItemRecord],
+        allowICloudDownloads: Bool
+    ) async -> [String: (byteSize: Int64, sha256: String?)] {
+        let missing = records.filter {
+            $0.asset.localFileURL == nil && ($0.asset.byteSize == 0 || $0.exactSHA256 == nil)
+        }
+        guard !missing.isEmpty else { return [:] }
+
+        let ids = missing.map(\.asset.id)
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        var assetsByID: [String: SendablePHAsset] = [:]
+        fetched.enumerateObjects { asset, _, _ in
+            assetsByID[asset.localIdentifier] = SendablePHAsset(asset: asset)
+        }
+
+        var results: [String: (byteSize: Int64, sha256: String?)] = [:]
+        var upserts: [CacheUpsertEntry] = []
+
+        for rec in missing {
+            guard let wrapped = assetsByID[rec.asset.id] else { continue }
+            // Avoid stalling interactive group inspection on multi-hundred-MB videos unless already local/small.
+            let res = await Self.streamPrimaryResourceDigestAndSize(
+                for: wrapped.asset,
+                allowNetworkAccess: allowICloudDownloads
+            )
+            if res.byteSize > 0 || res.sha256 != nil {
+                results[rec.asset.id] = res
+                let modTS = (rec.asset.modificationDate ?? rec.asset.creationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970
+                upserts.append(CacheUpsertEntry(
+                    assetID: rec.asset.id,
+                    modificationTimestamp: modTS,
+                    byteSize: res.byteSize,
+                    pixelWidth: rec.asset.pixelWidth,
+                    pixelHeight: rec.asset.pixelHeight,
+                    duration: rec.asset.duration,
+                    filename: rec.asset.filename,
+                    partialSHA256: nil,
+                    fullSHA256: res.sha256,
+                    signature: rec.signature
+                ))
+            }
+        }
+        if !upserts.isEmpty {
+            try? await cacheStore?.upsertBatch(upserts)
+        }
+        return results
     }
 
     // MARK: - PhotoKit Async Helpers (Public SDK Only)

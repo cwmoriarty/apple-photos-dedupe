@@ -98,6 +98,8 @@ final class ScanViewModel {
     private(set) var isStaging = false
     private(set) var progress: ScanProgress?
     private(set) var groups: [DuplicateGroup] = []
+    private(set) var totalStageableCount: Int = 0
+    private(set) var totalReclaimableBytes: Int64 = 0
     private(set) var scannedAssetCount = 0
     private(set) var cacheHitCount = 0
     private(set) var skippedICloudCount = 0
@@ -109,6 +111,9 @@ final class ScanViewModel {
         didSet {
             if let g = groups.first(where: { $0.id == selectedGroupID }) {
                 selectedAnchorAssetID = activeKeeperID(for: g)
+                if sourceMode == .photosLibrary {
+                    enrichSelectedGroupIfNeeded(g)
+                }
             }
         }
     }
@@ -129,6 +134,7 @@ final class ScanViewModel {
     private var protectedAlbumAssetIDs: Set<String> = []
     private var scanTask: Task<Void, Never>?
     private var reclusterTask: Task<Void, Never>?
+    private var enrichGroupTask: Task<Void, Never>?
     private let scanner = PhotoLibraryScanner()
     private let stager = PhotoAlbumStager()
     private let thumbnailCache: NSCache<NSString, NSImage> = {
@@ -235,14 +241,6 @@ final class ScanViewModel {
         )
     }
 
-    var totalStageableCount: Int {
-        groups.reduce(0) { $0 + stageableAssets(for: $1).count }
-    }
-
-    var totalReclaimableBytes: Int64 {
-        groups.reduce(0) { $0 + reclaimableBytes(for: $1) }
-    }
-
     func setKeeper(_ asset: CandidateAsset, in group: DuplicateGroup) {
         guard !asset.isCorrupt else { return }
         for member in group.assets {
@@ -251,6 +249,7 @@ final class ScanViewModel {
         preferredKeeperAssetIDs.insert(asset.id)
         excludedAssetIDs.remove(asset.id)
         selectedAnchorAssetID = asset.id
+        recomputeTotals()
     }
 
     func toggleExclusion(for asset: CandidateAsset) {
@@ -259,6 +258,7 @@ final class ScanViewModel {
         } else {
             excludedAssetIDs.insert(asset.id)
         }
+        recomputeTotals()
     }
 
     func revealInFinder(_ asset: CandidateAsset) {
@@ -363,6 +363,7 @@ final class ScanViewModel {
                 self.cachedRecords = session.records
                 let ordered = self.sortGroups(session.groups)
                 self.groups = ordered
+                self.recomputeTotals()
                 self.scannedAssetCount = session.scannedCount
                 self.cacheHitCount = session.cacheHitCount
                 self.skippedICloudCount = session.skippedICloudCount
@@ -419,6 +420,7 @@ final class ScanViewModel {
                 let ids = assets.map(\.id)
                 let added = try await stager.stageCandidates(assetIdentifiers: ids)
                 stagedAssetIDs.formUnion(ids)
+                recomputeTotals()
                 if added > 0 {
                     statusBanner = "Staged \(added) duplicate \(added == 1 ? "item" : "items") into \"\(PhotoAlbumStager.defaultAlbumTitle)\" in Apple Photos."
                 } else {
@@ -557,8 +559,11 @@ final class ScanViewModel {
 
     private func resetResults() {
         reclusterTask?.cancel()
+        enrichGroupTask?.cancel()
         cachedRecords = []
         groups = []
+        totalStageableCount = 0
+        totalReclaimableBytes = 0
         preferredKeeperAssetIDs = []
         excludedAssetIDs = []
         stagedAssetIDs = []
@@ -676,6 +681,7 @@ final class ScanViewModel {
             let anchorAsset = self.selectedAnchorAssetID
 
             self.groups = sorted
+            self.recomputeTotals()
             if let previousID, sorted.contains(where: { $0.id == previousID }) {
                 self.selectedGroupID = previousID
             } else if let anchorAsset,
@@ -688,36 +694,158 @@ final class ScanViewModel {
         }
     }
 
+    private func recomputeTotals() {
+        var count = 0
+        var bytes: Int64 = 0
+        let excluded = excludedAssetIDs.union(stagedAssetIDs)
+        let protectFav = protectFavorites
+        for group in groups {
+            let keeper = activeKeeperID(for: group)
+            for asset in group.assets {
+                guard asset.id != keeper else { continue }
+                if excluded.contains(asset.id) { continue }
+                if asset.inProtectedAlbum { continue }
+                if protectFav && asset.isFavorite { continue }
+                count += 1
+                bytes += max(0, asset.byteSize)
+            }
+        }
+        totalStageableCount = count
+        totalReclaimableBytes = bytes
+    }
+
+    private func enrichSelectedGroupIfNeeded(_ group: DuplicateGroup) {
+        let memberIDs = Set(group.assets.map(\.id))
+        let targetRecords = cachedRecords.filter {
+            memberIDs.contains($0.asset.id) && $0.asset.localFileURL == nil && ($0.asset.byteSize == 0 || $0.exactSHA256 == nil)
+        }
+        guard !targetRecords.isEmpty else { return }
+
+        enrichGroupTask?.cancel()
+        let allowNet = allowICloudDownloads
+        let scannerRef = scanner
+        let targetGroupID = group.id
+
+        enrichGroupTask = Task { [weak self] in
+            let enriched = await scannerRef.enrichPhotoKitGroupResources(
+                records: targetRecords,
+                allowICloudDownloads: allowNet
+            )
+            guard let self, !Task.isCancelled, !enriched.isEmpty else { return }
+
+            for idx in self.cachedRecords.indices {
+                let rec = self.cachedRecords[idx]
+                guard let info = enriched[rec.asset.id] else { continue }
+                let newBytes = info.byteSize > 0 ? info.byteSize : rec.asset.byteSize
+                let newSHA = info.sha256 ?? rec.exactSHA256
+                let updatedAsset = CandidateAsset(
+                    id: rec.asset.id,
+                    filename: rec.asset.filename,
+                    pixelWidth: rec.asset.pixelWidth,
+                    pixelHeight: rec.asset.pixelHeight,
+                    byteSize: newBytes,
+                    duration: rec.asset.duration,
+                    creationDate: rec.asset.creationDate,
+                    modificationDate: rec.asset.modificationDate,
+                    formatFidelity: rec.asset.formatFidelity,
+                    mediaKind: rec.asset.mediaKind,
+                    isFavorite: rec.asset.isFavorite,
+                    inProtectedAlbum: rec.asset.inProtectedAlbum,
+                    hasLocation: rec.asset.hasLocation,
+                    isCorrupt: rec.asset.isCorrupt
+                )
+                self.cachedRecords[idx] = ScannedItemRecord(asset: updatedAsset, exactSHA256: newSHA, signature: rec.signature)
+            }
+
+            if let gIdx = self.groups.firstIndex(where: { $0.id == targetGroupID }) {
+                let oldGroup = self.groups[gIdx]
+                let updatedAssets = oldGroup.assets.map { a -> CandidateAsset in
+                    guard let info = enriched[a.id], info.byteSize > 0 else { return a }
+                    return CandidateAsset(
+                        id: a.id,
+                        filename: a.filename,
+                        pixelWidth: a.pixelWidth,
+                        pixelHeight: a.pixelHeight,
+                        byteSize: info.byteSize,
+                        duration: a.duration,
+                        creationDate: a.creationDate,
+                        modificationDate: a.modificationDate,
+                        formatFidelity: a.formatFidelity,
+                        mediaKind: a.mediaKind,
+                        isFavorite: a.isFavorite,
+                        inProtectedAlbum: a.inProtectedAlbum,
+                        hasLocation: a.hasLocation,
+                        isCorrupt: a.isCorrupt
+                    )
+                }
+                let shas = Set(updatedAssets.compactMap { a in
+                    self.cachedRecords.first(where: { $0.asset.id == a.id })?.exactSHA256
+                })
+                let allHaveSHA = updatedAssets.allSatisfy { a in
+                    self.cachedRecords.first(where: { $0.asset.id == a.id })?.exactSHA256 != nil
+                }
+                let isExact = allHaveSHA && shas.count == 1
+                self.groups[gIdx] = DuplicateGroup(
+                    id: oldGroup.id,
+                    matchTier: isExact ? .exactSHA256 : oldGroup.matchTier,
+                    similarityPercent: isExact ? 100 : oldGroup.similarityPercent,
+                    assets: updatedAssets,
+                    keeperID: oldGroup.keeperID,
+                    stageIDs: oldGroup.stageIDs
+                )
+                self.recomputeTotals()
+            }
+        }
+    }
+
     private func sortGroups(_ input: [DuplicateGroup]) -> [DuplicateGroup] {
+        guard input.count > 1 else { return input }
+        let excluded = excludedAssetIDs.union(stagedAssetIDs)
+        let protectFav = protectFavorites
+
+        func bytesFor(_ g: DuplicateGroup) -> Int64 {
+            let keeper = activeKeeperID(for: g)
+            var sum: Int64 = 0
+            for a in g.assets {
+                guard a.id != keeper else { continue }
+                if excluded.contains(a.id) || a.inProtectedAlbum || (protectFav && a.isFavorite) { continue }
+                sum += max(0, a.byteSize)
+            }
+            return sum
+        }
+
         switch sortOrder {
         case .reclaimableBytes:
-            return input.sorted { lhs, rhs in
-                let lb = reclaimableBytes(for: lhs)
-                let rb = reclaimableBytes(for: rhs)
-                if lb != rb { return lb > rb }
-                return lhs.id < rhs.id
-            }
+            let keyed = input.map { ($0, bytesFor($0)) }
+            return keyed.sorted { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                if lhs.0.assets.count != rhs.0.assets.count { return lhs.0.assets.count > rhs.0.assets.count }
+                return lhs.0.id < rhs.0.id
+            }.map(\.0)
         case .similarity:
-            return input.sorted { lhs, rhs in
-                if lhs.similarityPercent != rhs.similarityPercent {
-                    return lhs.similarityPercent > rhs.similarityPercent
+            let keyed = input.map { ($0, bytesFor($0)) }
+            return keyed.sorted { lhs, rhs in
+                if lhs.0.similarityPercent != rhs.0.similarityPercent {
+                    return lhs.0.similarityPercent > rhs.0.similarityPercent
                 }
-                return reclaimableBytes(for: lhs) > reclaimableBytes(for: rhs)
-            }
+                return lhs.1 > rhs.1
+            }.map(\.0)
         case .itemCount:
-            return input.sorted { lhs, rhs in
-                if lhs.assets.count != rhs.assets.count {
-                    return lhs.assets.count > rhs.assets.count
+            let keyed = input.map { ($0, bytesFor($0)) }
+            return keyed.sorted { lhs, rhs in
+                if lhs.0.assets.count != rhs.0.assets.count {
+                    return lhs.0.assets.count > rhs.0.assets.count
                 }
-                return reclaimableBytes(for: lhs) > reclaimableBytes(for: rhs)
-            }
+                return lhs.1 > rhs.1
+            }.map(\.0)
         case .newestDate:
-            return input.sorted { lhs, rhs in
-                let ld = lhs.assets.compactMap(\.creationDate).max() ?? .distantPast
-                let rd = rhs.assets.compactMap(\.creationDate).max() ?? .distantPast
-                if ld != rd { return ld > rd }
-                return lhs.id < rhs.id
+            let keyed = input.map { g in
+                (g, g.assets.compactMap(\.creationDate).max() ?? .distantPast)
             }
+            return keyed.sorted { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                return lhs.0.id < rhs.0.id
+            }.map(\.0)
         }
     }
 }

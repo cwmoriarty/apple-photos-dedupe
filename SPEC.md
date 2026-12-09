@@ -1,16 +1,16 @@
-# PhotosDedupe — Architecture and Specification
+# apple-photos-dedupe — Architecture and Specification
 
 ## 1. Purpose
 
-Apple Photos' built-in Duplicates album uses fixed thresholds, gives no control over perceptual algorithms, frequently misses rotated or cropped exports, and offers no customizable Keep-Rule ranking. **PhotosDedupe** is a native Swift and SwiftUI macOS app (`macOS 15+`, Swift 6) that brings multi-tier perceptual deduplication and deterministic Keep-Rule ranking natively to PhotoKit and local folders.
+`apple-photos-dedupe` is a native Swift and SwiftUI macOS app (`macOS 15+`, Swift 6) for exact and perceptual deduplication of Apple Photos libraries and local folders using deterministic Keep-Rule ranking.
 
-Instead of deleting assets automatically, PhotosDedupe stages non-keeper duplicate candidates into a dedicated **"Review Duplicates"** album inside Apple Photos (or moves confirmed local-folder duplicates to macOS Trash).
+Instead of deleting assets automatically, `apple-photos-dedupe` stages non-keeper duplicate candidates into a dedicated **"Review Duplicates"** album inside Apple Photos (or moves confirmed local-folder duplicates to macOS Trash).
 
 ---
 
 ## 2. Design and Ecosystem Standards
 
-- **Packaging**: Pure SwiftPM layout (`Package.swift` + `Scripts/package_app.sh` producing `PhotosDedupe.app` with PhotoKit `Info.plist` usage descriptions and `PrivacyInfo.xcprivacy`).
+- **Packaging**: Pure SwiftPM layout (`Package.swift` + `Scripts/package_app.sh` producing `apple-photos-dedupe.app` with PhotoKit `Info.plist` usage descriptions and `PrivacyInfo.xcprivacy`).
 - **Accent Palette (`milkweed.app` green)**:
   - Light mode: accent `#2d6a4f`, hover `#23533d`, soft tint `rgba(45, 106, 79, 0.11)`, on-accent ink `#ffffff`.
   - Dark mode: accent `#74c69d`, hover `#8fd4b2`, soft tint `rgba(116, 198, 157, 0.14)`, on-accent ink `#0c1f17`.
@@ -22,7 +22,7 @@ Instead of deleting assets automatically, PhotosDedupe stages non-keeper duplica
 
 ### Tier 1: Byte-Exact Verification
 - **Local Folders**: Groups regular files (skipping symlinks and out-of-tree targets) by exact byte count, computes `4 KB` head and `4 KB` tail `SHA-256` slices on size collisions, and streams full `64 KB`-chunked `CryptoKit.SHA256` only when partial digests collide.
-- **Apple Photos**: Runs bounded parallel PhotoKit thumbnail analysis first, then streams public `PHAssetResourceManager.requestData` on candidate duplicate clusters to compute exact byte counts and `SHA-256` digests without private KVC calls.
+- **Apple Photos**: Runs bounded parallel PhotoKit thumbnail analysis first, clusters via Pigeonhole Multi-Index Hashing, returns groups immediately, and streams public `PHAssetResourceManager.requestData` lazily on inspected groups to compute exact byte counts and `SHA-256` digests without private KVC calls.
 
 ### Tier 2: Perceptual Image Similarity and Decode Guard
 - Decodes EXIF-oriented `512x512` thumbnails (`kCGImageSourceCreateThumbnailFromImageAlways` / PhotoKit `.highQualityFormat`), distinguishes uncached iCloud-only items from corrupt payloads, and refuses to elect corrupt files or poison the SQLite cache.
@@ -31,10 +31,10 @@ Instead of deleting assets automatically, PhotosDedupe stages non-keeper duplica
   2. **`dHash` (Gradient)** — `64`-bit horizontal luminance gradient hash using uniform fractional box integration.
   3. **`wHash` (Haar Wavelet)** — `64`-bit two-level 2D Haar wavelet signature.
   4. **`Apple Vision`** — four-orientation (`0°`, `90°`, `180°`, `270°`) L2-normalized `VNGenerateImageFeaturePrintRequest` cosine similarity via `vDSP_dotpr`, backfilled on demand if selected after a fast `pHash` scan.
-- Symmetric dihedral `90°/180°/270°` rotation matching and metric BK-Tree lookup paired with star-pivot medoid partitioning (preventing single-linkage burst-chain drift) and off-main-thread slider re-clustering (`85%..100%`).
+- Symmetric dihedral `90°/180°/270°` rotation matching and exact Pigeonhole Multi-Index Hashing (CSR flat tables parallelized across CPU cores) paired with star-pivot medoid partitioning (preventing single-linkage burst-chain drift) and off-main-thread slider re-clustering (`85%..100%`).
 
 ### Tier 3: Video and Live Photo Similarity
-- Duration tolerance pre-filter (`max(1.5s, 8% of clip duration)`).
+- Duration-sorted sliding-window pre-filter (`max(1.5s, 8% of clip duration)` in `O(V log V + K)`).
 - `AVAssetImageGenerator` (`VideoToolbox` hardware decode) keyframe sampling at `15%`, `50%`, and `85%` of clip duration with whole-clip four-orientation `64`-bit `pHash` comparison.
 
 ---

@@ -83,14 +83,27 @@ public actor HashCacheStore {
             appropriateFor: nil,
             create: true
         )
-        let dir = base.appendingPathComponent("PhotosDedupe", isDirectory: true)
+        let dir = base.appendingPathComponent("apple-photos-dedupe", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dbFile = dir.appendingPathComponent("hash_cache_v1.sqlite")
-        let legacyFile = base.appendingPathComponent("ApplePhotosDedupe/hash_cache_v1.sqlite")
-        if !FileManager.default.fileExists(atPath: dbFile.path),
-           FileManager.default.fileExists(atPath: legacyFile.path)
-        {
-            try? FileManager.default.moveItem(at: legacyFile, to: dbFile)
+        if !FileManager.default.fileExists(atPath: dbFile.path) {
+            for legacyFolder in ["PhotosDedupe", "ApplePhotosDedupe"] {
+                let legacyDir = base.appendingPathComponent(legacyFolder, isDirectory: true)
+                let legacyDB = legacyDir.appendingPathComponent("hash_cache_v1.sqlite")
+                if FileManager.default.fileExists(atPath: legacyDB.path) {
+                    // Move main DB together with any WAL/SHM sidecars so uncheckpointed rows (e.g. 400k scans) are preserved intact.
+                    for suffix in ["", "-wal", "-shm"] {
+                        let src = legacyDir.appendingPathComponent("hash_cache_v1.sqlite\(suffix)")
+                        let dst = dir.appendingPathComponent("hash_cache_v1.sqlite\(suffix)")
+                        if FileManager.default.fileExists(atPath: src.path),
+                           !FileManager.default.fileExists(atPath: dst.path)
+                        {
+                            try? FileManager.default.moveItem(at: src, to: dst)
+                        }
+                    }
+                    break
+                }
+            }
         }
         return dbFile
     }
@@ -236,6 +249,58 @@ public actor HashCacheStore {
             fullSHA256: full,
             signature: sig
         )
+    }
+
+    /// Bulk-loads all valid cached records in a single SQLite scan (avoids 400k actor hops on large libraries).
+    public func loadAll() throws -> [String: CachedAssetRecord] {
+        guard let db else { return [:] }
+        let sql = """
+        SELECT asset_id, mod_timestamp, byte_size, pixel_width, pixel_height, duration, filename, uti, partial_sha256, full_sha256, signature_json
+        FROM asset_hashes;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [String: CachedAssetRecord] = [:]
+        results.reserveCapacity(16_384)
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let assetID = columnText(stmt, index: 0) else { continue }
+            let cachedMod = sqlite3_column_double(stmt, 1)
+            let cachedSize = sqlite3_column_int64(stmt, 2)
+            let width = Int(sqlite3_column_int64(stmt, 3))
+            let height = Int(sqlite3_column_int64(stmt, 4))
+            let duration = sqlite3_column_double(stmt, 5)
+            let filename = columnText(stmt, index: 6)
+            let uti = columnText(stmt, index: 7)
+            let partial = columnText(stmt, index: 8)
+            let full = columnText(stmt, index: 9)
+            var sig: ImageSignature?
+            if let blob = columnData(stmt, index: 10),
+               let decoded = try? decoder.decode(ImageSignature.self, from: blob),
+               !decoded.isCorrupt,
+               !decoded.isSkippedICloud
+            {
+                sig = decoded
+            }
+            results[assetID] = CachedAssetRecord(
+                assetID: assetID,
+                modificationTimestamp: cachedMod,
+                byteSize: cachedSize,
+                pixelWidth: width,
+                pixelHeight: height,
+                duration: duration,
+                filename: filename,
+                uti: uti,
+                partialSHA256: partial,
+                fullSHA256: full,
+                signature: sig
+            )
+        }
+        return results
     }
 
     public func upsert(

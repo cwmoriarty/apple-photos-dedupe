@@ -349,6 +349,68 @@ struct DedupeEngineFullTests {
         #expect(afterGroups.first?.assets.count == 2)
     }
 
+    @Test("Clusters 400,000 perceptual hashes including degenerate identical-hash cliques in under 10 seconds")
+    func scalesTo400kSignaturesWithoutHanging() {
+        let total = 400_000
+        var items: [(id: String, sig: ImageSignature)] = []
+        items.reserveCapacity(total)
+
+        // Deterministic splitmix64 PRNG so test is reproducible and fast
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func nextRand() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+
+        // 1. Degenerate clique: 5,000 solid-black images with identical pHash = 0
+        let zeroSig = ImageSignature(pHashes: [0, 0, 0, 0], dHashes: [0, 0, 0, 0], wHashes: [0, 0, 0, 0], isCorrupt: false)
+        for i in 0..<5_000 {
+            items.append(("zero-\(i)", zeroSig))
+        }
+
+        // 2. 2,000 near-duplicate rotated pairs (3 bits apart -> 95% similarity)
+        for i in 0..<2_000 {
+            let h0 = nextRand()
+            let h90 = nextRand()
+            let h180 = nextRand()
+            let h270 = nextRand()
+            let sigA = ImageSignature(pHashes: [h0, h90, h180, h270], dHashes: [h0], wHashes: [h0], isCorrupt: false)
+            // Rotated 90 deg + 3 bit flips
+            let h90Mut = h90 ^ 0b1011
+            let sigB = ImageSignature(pHashes: [h90Mut, h180, h270, h0], dHashes: [h90Mut], wHashes: [h90Mut], isCorrupt: false)
+            items.append(("pairA-\(i)", sigA))
+            items.append(("pairB-\(i)", sigB))
+        }
+
+        // 3. Fill remaining ~391,000 distinct random photos
+        while items.count < total {
+            let idx = items.count
+            let h0 = nextRand()
+            let h90 = nextRand()
+            let h180 = nextRand()
+            let h270 = nextRand()
+            items.append(("u-\(idx)", ImageSignature(pHashes: [h0, h90, h180, h270], dHashes: [h0], wHashes: [h0], isCorrupt: false)))
+        }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let clusters = BKTreeClusterer.cluster(
+            items: items,
+            algorithm: .pHash,
+            minSimilarityPercent: 92,
+            matchRotations: true
+        )
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        #expect(elapsed < 10.0, "400k clustering took \(elapsed)s (must complete in < 10s)")
+        // Must contain the 5,000-item zero cluster and all 2,000 rotated duplicate pairs
+        let hasZeroCluster = clusters.contains { $0.memberIDs.count == 5_000 }
+        #expect(hasZeroCluster)
+        #expect(clusters.count >= 2_001)
+    }
+
     @Test("pHash excludes DC bias, rotational similarity is strictly symmetric, and burst chains do not collapse into megagroups")
     func pHashDCInvarianceSymmetryAndBurstGuard() throws {
         // 1. Uniform brightness offset must not flip bit 0 of pHash
