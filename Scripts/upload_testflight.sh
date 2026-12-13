@@ -15,6 +15,7 @@ if [[ -f "${APPLE_KEYS_DIR}/apple-signing.env" ]]; then
 fi
 
 APP_NAME=${APP_NAME:-apple-photos-dedupe}
+MAS_DISPLAY_NAME=${MAS_DISPLAY_NAME:-PhotosDedupe}
 SOURCE_TARGET_DIR=${SOURCE_TARGET_DIR:-ApplePhotosDedupe}
 BUNDLE_ID=${BUNDLE_ID:-com.cwmoriarty.apple-photos-dedupe}
 TEAM_ID=${TEAM_ID:-H6PKD5RFCR}
@@ -40,8 +41,8 @@ cat > "$TF_DIR/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>\$(PRODUCT_NAME)</string>
-    <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
+    <key>CFBundleName</key><string>${MAS_DISPLAY_NAME}</string>
+    <key>CFBundleDisplayName</key><string>${MAS_DISPLAY_NAME}</string>
     <key>CFBundleIdentifier</key><string>\$(PRODUCT_BUNDLE_IDENTIFIER)</string>
     <key>CFBundleExecutable</key><string>\$(EXECUTABLE_NAME)</string>
     <key>CFBundlePackageType</key><string>\$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
@@ -50,8 +51,8 @@ cat > "$TF_DIR/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>\$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
-    <key>NSPhotoLibraryUsageDescription</key><string>apple-photos-dedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
-    <key>NSPhotoLibraryAddUsageDescription</key><string>apple-photos-dedupe creates and updates the Review Duplicates album in Apple Photos.</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>${MAS_DISPLAY_NAME} scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>${MAS_DISPLAY_NAME} creates and updates the Review Duplicates album in Apple Photos.</string>
 </dict>
 </plist>
 PLIST

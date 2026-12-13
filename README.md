@@ -19,9 +19,9 @@ brew install --cask cwmoriarty/tap/apple-photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`apple-photos-dedupe-1.0.3.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+1. Download **`apple-photos-dedupe-1.0.4.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
 2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
-3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, clicking **Skip** on any photo you want to keep too, or opening **Loupe Compare**), then click **Stage to Album**.
+3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, pressing `Space` for **Loupe Compare**, `K` to **Skip** any photo you want to keep too, `S` to **Stage**, `[` / `]` to step between groups, or `⌘E` / `⇧⌘E` to export a JSON or CSV dry-run report), then click **Stage to Album**.
 4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.

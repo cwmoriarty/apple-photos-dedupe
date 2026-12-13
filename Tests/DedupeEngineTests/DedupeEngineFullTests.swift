@@ -880,4 +880,104 @@ struct DedupeEngineFullTests {
         let matched = clusters.contains { Set($0.memberIDs).isSuperset(of: ["vis-42", "vis-42-rot180"]) }
         #expect(matched)
     }
+
+    @Test("DuplicateReportExporter serializes accurate JSON and formula-safe RFC-4180 CSV across keeper overrides, skipped, protected, and staged items")
+    func duplicateReportExporterJSONAndCSV() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let a1 = CandidateAsset(
+            id: "id-raw",
+            filename: "IMG_001.DNG",
+            pixelWidth: 8064,
+            pixelHeight: 6048,
+            byteSize: 40_000_000,
+            creationDate: fixedDate,
+            formatFidelity: .raw,
+            mediaKind: .photo,
+            isFavorite: false,
+            inProtectedAlbum: false,
+            hasLocation: true
+        )
+        let a2 = CandidateAsset(
+            id: "id-heic",
+            filename: "IMG_001, \"copy\".HEIC",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 2_500_000,
+            creationDate: fixedDate,
+            formatFidelity: .heic,
+            mediaKind: .photo
+        )
+        let a3 = CandidateAsset(
+            id: "id-skip",
+            filename: "=SUM(1,2)_chat.JPG",
+            pixelWidth: 2048,
+            pixelHeight: 1536,
+            byteSize: 900_000,
+            creationDate: fixedDate,
+            formatFidelity: .lossyCompressed,
+            mediaKind: .photo
+        )
+        let a4 = CandidateAsset(
+            id: "id-fav",
+            filename: "IMG_001_fav.JPG",
+            pixelWidth: 2048,
+            pixelHeight: 1536,
+            byteSize: 850_000,
+            creationDate: fixedDate,
+            formatFidelity: .lossyCompressed,
+            mediaKind: .photo,
+            isFavorite: true
+        )
+
+        let group = DuplicateGroup(
+            id: "grp-1",
+            matchTier: .perceptualImage,
+            similarityPercent: 96,
+            assets: [a1, a2, a3, a4],
+            keeperID: "id-raw",
+            stageIDs: ["id-heic", "id-skip"]
+        )
+
+        let report = DuplicateReportExporter.buildReport(
+            groups: [group],
+            source: "Apple Photos",
+            algorithm: .pHash,
+            similarityThresholdPercent: 92,
+            matchRotations: true,
+            protectFavorites: true,
+            scannedAssetCount: 120,
+            preferredKeeperIDs: [],
+            excludedAssetIDs: ["id-skip"],
+            stagedAssetIDs: [],
+            generatedAt: fixedDate
+        )
+
+        #expect(report.summary.duplicateGroupCount == 1)
+        #expect(report.summary.stageableCandidateCount == 1)
+        #expect(report.summary.reclaimableBytes == 2_500_000)
+
+        let items = try #require(report.groups.first?.items)
+        #expect(items.count == 4)
+        #expect(items[0].disposition == .keeper)
+        #expect(items[1].disposition == .stage)
+        #expect(items[2].disposition == .skipped)
+        #expect(items[3].disposition == .protected)
+
+        // JSON round-trip check
+        let jsonData = try DuplicateReportExporter.encodeJSON(report)
+        let decoded = try JSONDecoder().decode(DuplicateExportReport.self, from: jsonData)
+        #expect(decoded == report)
+
+        // CSV RFC-4180 quoting + spreadsheet formula-injection neutralization check
+        let csvData = DuplicateReportExporter.encodeCSV(report)
+        let csvText = try #require(String(data: csvData, encoding: .utf8))
+        let lines = csvText.split(separator: "\r\n", omittingEmptySubsequences: false)
+        // Header + 4 items + trailing empty element after final CRLF
+        #expect(lines.count == 6)
+        #expect(lines[0].starts(with: "group_index,group_id,match_tier,similarity_percent,disposition,filename,"))
+        // Comma and quotes in IMG_001, "copy".HEIC must be RFC-4180 escaped as "IMG_001, ""copy"".HEIC"
+        #expect(csvText.contains("\"IMG_001, \"\"copy\"\".HEIC\""))
+        // Leading '=' in filename must be neutralized with leading apostrophe so spreadsheets do not execute formulas
+        #expect(csvText.contains("'=SUM(1,2)_chat.JPG"))
+    }
 }

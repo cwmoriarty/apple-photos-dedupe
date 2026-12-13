@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import Observation
 import Photos
+import UniformTypeIdentifiers
 
 public enum ScanSourceMode: String, CaseIterable, Identifiable {
     case photosLibrary = "Apple Photos"
@@ -128,6 +129,8 @@ final class ScanViewModel {
     var statusBanner: String?
     var errorMessage: String?
     var photosAccessDenied = false
+    var loupeCandidate: CandidateAsset?
+    var confirmTrashSelectedGroup = false
 
     private var selectedAnchorAssetID: String?
     @ObservationIgnored private var cachedRecords: [ScannedItemRecord] = []
@@ -260,6 +263,140 @@ final class ScanViewModel {
             excludedAssetIDs.insert(asset.id)
         }
         recomputeTotals()
+    }
+
+    // MARK: - Keyboard Triage & Dry-Run Report Export
+
+    func primaryTriageCandidate(in group: DuplicateGroup) -> CandidateAsset? {
+        let kID = activeKeeperID(for: group)
+        if let stageable = stageableAssets(for: group).first {
+            return stageable
+        }
+        return group.assets.first(where: { $0.id != kID })
+    }
+
+    var primaryTriageCandidateForSelectedGroup: CandidateAsset? {
+        guard let g = selectedGroup else { return nil }
+        return primaryTriageCandidate(in: g)
+    }
+
+    func skippablePrimaryCandidate(in group: DuplicateGroup) -> CandidateAsset? {
+        let kID = activeKeeperID(for: group)
+        return group.assets.first { asset in
+            guard asset.id != kID, !asset.isCorrupt else { return false }
+            if isStaged(asset) { return false }
+            if asset.inProtectedAlbum || (protectFavorites && asset.isFavorite) { return false }
+            return true
+        }
+    }
+
+    var canStageSelectedGroup: Bool {
+        guard let g = selectedGroup else { return false }
+        return !stageableAssets(for: g).isEmpty
+    }
+
+    var canToggleSkipInSelectedGroup: Bool {
+        guard let g = selectedGroup else { return false }
+        return skippablePrimaryCandidate(in: g) != nil
+    }
+
+    func toggleLoupeForSelectedGroup() {
+        if loupeCandidate != nil {
+            loupeCandidate = nil
+            return
+        }
+        guard let g = selectedGroup, let cand = primaryTriageCandidate(in: g) else { return }
+        loupeCandidate = cand
+    }
+
+    func triggerStageSelectedGroup() {
+        guard let g = selectedGroup,
+              !stageableAssets(for: g).isEmpty,
+              !isStaging,
+              !isScanning
+        else { return }
+        if sourceMode == .localFolder {
+            confirmTrashSelectedGroup = true
+        } else {
+            Task { await stageGroup(g) }
+        }
+    }
+
+    func toggleSkipPrimaryCandidateInSelectedGroup() {
+        guard let g = selectedGroup,
+              let cand = skippablePrimaryCandidate(in: g)
+        else { return }
+        toggleExclusion(for: cand)
+    }
+
+    func selectNextGroup() {
+        guard !groups.isEmpty else { return }
+        guard let currentID = selectedGroup?.id,
+              let idx = groups.firstIndex(where: { $0.id == currentID })
+        else {
+            selectedGroupID = groups.first?.id
+            return
+        }
+        let nextIdx = min(groups.count - 1, idx + 1)
+        selectedGroupID = groups[nextIdx].id
+    }
+
+    func selectPreviousGroup() {
+        guard !groups.isEmpty else { return }
+        guard let currentID = selectedGroup?.id,
+              let idx = groups.firstIndex(where: { $0.id == currentID })
+        else {
+            selectedGroupID = groups.first?.id
+            return
+        }
+        let prevIdx = max(0, idx - 1)
+        selectedGroupID = groups[prevIdx].id
+    }
+
+    func buildCurrentExportReport() -> DuplicateExportReport {
+        DuplicateReportExporter.buildReport(
+            groups: groups,
+            source: sourceMode.rawValue,
+            algorithm: algorithm,
+            similarityThresholdPercent: Int(similarity.rounded()),
+            matchRotations: matchRotations,
+            protectFavorites: protectFavorites,
+            scannedAssetCount: scannedAssetCount,
+            preferredKeeperIDs: preferredKeeperAssetIDs,
+            excludedAssetIDs: excludedAssetIDs,
+            stagedAssetIDs: stagedAssetIDs
+        )
+    }
+
+    func exportReport(format: DuplicateReportFormat) {
+        guard !groups.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [format == .json ? .json : .commaSeparatedText]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let stamp = formatter.string(from: Date())
+        panel.nameFieldStringValue = "apple-photos-dedupe-report-\(stamp).\(format.fileExtension)"
+        panel.prompt = "Export Report"
+        panel.message = "Save a dry-run duplicate report (\(format == .json ? "JSON" : "CSV")) before staging."
+
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        do {
+            let report = buildCurrentExportReport()
+            let data: Data
+            switch format {
+            case .json:
+                data = try DuplicateReportExporter.encodeJSON(report)
+            case .csv:
+                data = DuplicateReportExporter.encodeCSV(report)
+            }
+            try data.write(to: destURL, options: .atomic)
+            statusBanner = "Exported \(format == .json ? "JSON" : "CSV") report (\(groups.count) \(groups.count == 1 ? "group" : "groups")) to \(destURL.lastPathComponent)."
+        } catch {
+            errorMessage = "Could not export report: \(error.localizedDescription)"
+        }
     }
 
     func revealInFinder(_ asset: CandidateAsset) {
@@ -668,6 +805,8 @@ final class ScanViewModel {
         stagedAssetIDs = []
         selectedGroupID = nil
         selectedAnchorAssetID = nil
+        loupeCandidate = nil
+        confirmTrashSelectedGroup = false
         skippedICloudCount = 0
         lastScanAllowedICloud = nil
         hasCompletedScan = false

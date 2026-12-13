@@ -35,8 +35,17 @@ enum EcosystemPalette {
 struct ApplePhotosDedupeApp: App {
     @State private var viewModel = ScanViewModel()
 
+    private static var windowTitle: String {
+        if let display = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+           !display.isEmpty
+        {
+            return display
+        }
+        return "apple-photos-dedupe"
+    }
+
     var body: some Scene {
-        WindowGroup("apple-photos-dedupe") {
+        WindowGroup(Self.windowTitle) {
             MainWorkspaceView(viewModel: viewModel)
                 .frame(minWidth: 1040, minHeight: 680)
                 .tint(EcosystemPalette.accent)
@@ -44,13 +53,65 @@ struct ApplePhotosDedupeApp: App {
                     await viewModel.loadUserAlbumsIfAuthorized()
                 }
         }
+        .commands {
+            CommandGroup(after: .saveItem) {
+                Button("Export JSON Report…") {
+                    viewModel.exportReport(format: .json)
+                }
+                .keyboardShortcut("e", modifiers: [.command])
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning)
+
+                Button("Export CSV Report…") {
+                    viewModel.exportReport(format: .csv)
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning)
+            }
+
+            CommandMenu("Triage") {
+                Button(viewModel.loupeCandidate == nil ? "Loupe Compare" : "Close Loupe") {
+                    viewModel.toggleLoupeForSelectedGroup()
+                }
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(viewModel.primaryTriageCandidateForSelectedGroup == nil)
+
+                Button(
+                    viewModel.sourceMode == .photosLibrary
+                        ? "Stage Selected Group"
+                        : "Move Selected Group to Trash…"
+                ) {
+                    viewModel.triggerStageSelectedGroup()
+                }
+                .keyboardShortcut("s", modifiers: [])
+                .disabled(!viewModel.canStageSelectedGroup || viewModel.isStaging || viewModel.isScanning)
+
+                Button("Skip or Include Candidate") {
+                    viewModel.toggleSkipPrimaryCandidateInSelectedGroup()
+                }
+                .keyboardShortcut("k", modifiers: [])
+                .disabled(!viewModel.canToggleSkipInSelectedGroup)
+
+                Divider()
+
+                Button("Previous Duplicate Group") {
+                    viewModel.selectPreviousGroup()
+                }
+                .keyboardShortcut("[", modifiers: [])
+                .disabled(viewModel.groups.count < 2)
+
+                Button("Next Duplicate Group") {
+                    viewModel.selectNextGroup()
+                }
+                .keyboardShortcut("]", modifiers: [])
+                .disabled(viewModel.groups.count < 2)
+            }
+        }
     }
 }
 
 struct MainWorkspaceView: View {
     @Bindable var viewModel: ScanViewModel
     @State private var confirmTrashAll = false
-    @State private var loupeCandidate: CandidateAsset?
 
     var body: some View {
         NavigationSplitView {
@@ -60,10 +121,7 @@ struct MainWorkspaceView: View {
             GroupListColumnView(viewModel: viewModel)
                 .navigationSplitViewColumnWidth(min: 256, ideal: 296, max: 360)
         } detail: {
-            DetailColumnContainerView(
-                viewModel: viewModel,
-                loupeCandidate: $loupeCandidate
-            )
+            DetailColumnContainerView(viewModel: viewModel)
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -83,6 +141,21 @@ struct MainWorkspaceView: View {
                         )
                     }
                     .keyboardShortcut("r", modifiers: [.command])
+                }
+
+                if !viewModel.groups.isEmpty {
+                    Menu {
+                        Button("Export CSV (.csv)…") {
+                            viewModel.exportReport(format: .csv)
+                        }
+                        Button("Export JSON (.json)…") {
+                            viewModel.exportReport(format: .json)
+                        }
+                    } label: {
+                        Label("Export Report", systemImage: "square.and.arrow.up")
+                    }
+                    .help("Export a dry-run CSV or JSON report of duplicate groups")
+                    .disabled(viewModel.isScanning)
                 }
 
                 if viewModel.totalStageableCount > 0 {
@@ -116,7 +189,7 @@ struct MainWorkspaceView: View {
         } message: {
             Text("At least one keeper file in every duplicate group stays untouched in its folder. Moved files can be restored from macOS Trash.")
         }
-        .sheet(item: $loupeCandidate) { candidate in
+        .sheet(item: $viewModel.loupeCandidate) { candidate in
             if let group = viewModel.selectedGroup {
                 LoupeComparisonSheet(
                     viewModel: viewModel,
@@ -419,7 +492,6 @@ struct GroupListRowView: View {
 
 struct DetailColumnContainerView: View {
     @Bindable var viewModel: ScanViewModel
-    @Binding var loupeCandidate: CandidateAsset?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -511,8 +583,7 @@ struct DetailColumnContainerView: View {
             if let group = viewModel.selectedGroup {
                 GroupContactSheetView(
                     viewModel: viewModel,
-                    group: group,
-                    loupeCandidate: $loupeCandidate
+                    group: group
                 )
             } else {
                 EmptyScanLandingView(viewModel: viewModel)
@@ -576,10 +647,8 @@ struct EmptyScanLandingView: View {
 }
 
 struct GroupContactSheetView: View {
-    let viewModel: ScanViewModel
+    @Bindable var viewModel: ScanViewModel
     let group: DuplicateGroup
-    @Binding var loupeCandidate: CandidateAsset?
-    @State private var confirmTrashGroup = false
 
     private var activeKeeperID: String {
         viewModel.activeKeeperID(for: group)
@@ -599,12 +668,15 @@ struct GroupContactSheetView: View {
                         Text("\(group.assets.count) items in group · 1 keeper locked, \(stageableCount) eligible to stage")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                        Text("Shortcuts: Space Loupe · S Stage · K Skip · [ / ] Prev/Next · ⌘E Export")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
                     Spacer()
 
-                    if let firstCandidate = group.assets.first(where: { $0.id != activeKeeperID }) {
+                    if let firstCandidate = viewModel.primaryTriageCandidate(in: group) {
                         Button {
-                            loupeCandidate = firstCandidate
+                            viewModel.loupeCandidate = firstCandidate
                         } label: {
                             Label("Loupe Compare", systemImage: "plus.magnifyingglass")
                         }
@@ -612,11 +684,7 @@ struct GroupContactSheetView: View {
 
                     if stageableCount > 0 {
                         Button {
-                            if viewModel.sourceMode == .localFolder {
-                                confirmTrashGroup = true
-                            } else {
-                                Task { await viewModel.stageGroup(group) }
-                            }
+                            viewModel.triggerStageSelectedGroup()
                         } label: {
                             Text(
                                 viewModel.sourceMode == .photosLibrary
@@ -645,7 +713,7 @@ struct GroupContactSheetView: View {
                             group: group,
                             asset: asset,
                             isKeeper: asset.id == activeKeeperID,
-                            onCompare: { loupeCandidate = asset }
+                            onCompare: { viewModel.loupeCandidate = asset }
                         )
                     }
                 }
@@ -654,7 +722,7 @@ struct GroupContactSheetView: View {
         }
         .confirmationDialog(
             "Move \(stageableCount) duplicate \(stageableCount == 1 ? "file" : "files") in this group to Trash?",
-            isPresented: $confirmTrashGroup,
+            isPresented: $viewModel.confirmTrashSelectedGroup,
             titleVisibility: .visible
         ) {
             Button("Move to Trash", role: .destructive) {
@@ -974,6 +1042,7 @@ struct LoupeComparisonSheet: View {
                             Image(systemName: "chevron.left")
                         }
                         .controlSize(.small)
+                        .keyboardShortcut(.leftArrow, modifiers: [])
                         .accessibilityLabel("Previous candidate")
 
                         Text("Candidate \(activeCandidateIndex + 1) of \(candidates.count)")
@@ -987,6 +1056,7 @@ struct LoupeComparisonSheet: View {
                             Image(systemName: "chevron.right")
                         }
                         .controlSize(.small)
+                        .keyboardShortcut(.rightArrow, modifiers: [])
                         .accessibilityLabel("Next candidate")
                     }
                 }
@@ -1029,10 +1099,21 @@ struct LoupeComparisonSheet: View {
                 Spacer()
 
                 if !activeCandidate.isCorrupt {
+                    let isProtectedOrStaged = viewModel.isStaged(activeCandidate)
+                        || activeCandidate.inProtectedAlbum
+                        || (viewModel.protectFavorites && activeCandidate.isFavorite)
+                    if !isProtectedOrStaged {
+                        Button(viewModel.isExcluded(activeCandidate) ? "Include Candidate" : "Skip Candidate") {
+                            viewModel.toggleExclusion(for: activeCandidate)
+                        }
+                        .keyboardShortcut("k", modifiers: [])
+                    }
+
                     Button("Make \(activeCandidate.filename) Keeper") {
                         viewModel.setKeeper(activeCandidate, in: group)
                         dismiss()
                     }
+                    .keyboardShortcut("m", modifiers: [])
                 }
 
                 Button("Done") {
