@@ -59,21 +59,21 @@ struct ApplePhotosDedupeApp: App {
                     viewModel.exportReport(format: .json)
                 }
                 .keyboardShortcut("e", modifiers: [.command])
-                .disabled(viewModel.groups.isEmpty || viewModel.isScanning)
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isModalPanelOpen)
 
                 Button("Export CSV Report…") {
                     viewModel.exportReport(format: .csv)
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(viewModel.groups.isEmpty || viewModel.isScanning)
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isModalPanelOpen)
             }
 
             CommandMenu("Triage") {
                 Button(viewModel.loupeCandidate == nil ? "Loupe Compare" : "Close Loupe") {
                     viewModel.toggleLoupeForSelectedGroup()
                 }
-                .keyboardShortcut(.space, modifiers: [])
-                .disabled(viewModel.primaryTriageCandidateForSelectedGroup == nil)
+                .keyboardShortcut("y", modifiers: [.command])
+                .disabled(viewModel.isModalPanelOpen || viewModel.primaryTriageCandidateForSelectedGroup == nil)
 
                 Button(
                     viewModel.sourceMode == .photosLibrary
@@ -82,28 +82,28 @@ struct ApplePhotosDedupeApp: App {
                 ) {
                     viewModel.triggerStageSelectedGroup()
                 }
-                .keyboardShortcut("s", modifiers: [])
-                .disabled(!viewModel.canStageSelectedGroup || viewModel.isStaging || viewModel.isScanning)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .disabled(viewModel.isModalPanelOpen || !viewModel.canStageSelectedGroup || viewModel.isStaging || viewModel.isScanning)
 
                 Button("Skip or Include Candidate") {
                     viewModel.toggleSkipPrimaryCandidateInSelectedGroup()
                 }
-                .keyboardShortcut("k", modifiers: [])
-                .disabled(!viewModel.canToggleSkipInSelectedGroup)
+                .keyboardShortcut("k", modifiers: [.command])
+                .disabled(viewModel.isModalPanelOpen || !viewModel.canToggleSkipInSelectedGroup)
 
                 Divider()
 
                 Button("Previous Duplicate Group") {
                     viewModel.selectPreviousGroup()
                 }
-                .keyboardShortcut("[", modifiers: [])
-                .disabled(viewModel.groups.count < 2)
+                .keyboardShortcut("[", modifiers: [.command])
+                .disabled(viewModel.isModalPanelOpen || viewModel.groups.count < 2)
 
                 Button("Next Duplicate Group") {
                     viewModel.selectNextGroup()
                 }
-                .keyboardShortcut("]", modifiers: [])
-                .disabled(viewModel.groups.count < 2)
+                .keyboardShortcut("]", modifiers: [.command])
+                .disabled(viewModel.isModalPanelOpen || viewModel.groups.count < 2)
             }
         }
     }
@@ -199,6 +199,56 @@ struct MainWorkspaceView: View {
                 )
             }
         }
+        .onKeyPress { press in
+            handleSingleKeyTriage(press)
+        }
+    }
+
+    private func handleSingleKeyTriage(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.isEmpty,
+              !viewModel.isModalPanelOpen,
+              viewModel.loupeCandidate == nil,
+              !confirmTrashAll,
+              !viewModel.confirmTrashSelectedGroup,
+              !Self.isEditingTextInput()
+        else {
+            return .ignored
+        }
+
+        if press.key == .space {
+            guard viewModel.primaryTriageCandidateForSelectedGroup != nil else { return .ignored }
+            viewModel.toggleLoupeForSelectedGroup()
+            return .handled
+        }
+
+        switch press.characters.lowercased() {
+        case "s":
+            guard viewModel.canStageSelectedGroup, !viewModel.isStaging, !viewModel.isScanning else { return .ignored }
+            viewModel.triggerStageSelectedGroup()
+            return .handled
+        case "k":
+            guard viewModel.canToggleSkipInSelectedGroup else { return .ignored }
+            viewModel.toggleSkipPrimaryCandidateInSelectedGroup()
+            return .handled
+        case "[":
+            guard viewModel.groups.count >= 2 else { return .ignored }
+            viewModel.selectPreviousGroup()
+            return .handled
+        case "]":
+            guard viewModel.groups.count >= 2 else { return .ignored }
+            viewModel.selectNextGroup()
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+
+    private static func isEditingTextInput() -> Bool {
+        guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+        if let text = responder as? NSText {
+            return text.isEditable
+        }
+        return responder is NSTextField
     }
 }
 
@@ -668,7 +718,7 @@ struct GroupContactSheetView: View {
                         Text("\(group.assets.count) items in group · 1 keeper locked, \(stageableCount) eligible to stage")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Shortcuts: Space Loupe · S Stage · K Skip · [ / ] Prev/Next · ⌘E Export")
+                        Text("Shortcuts: Space / ⌘Y Loupe · S / ⌘↩ Stage · K / ⌘K Skip · [ / ] Prev/Next · ⌘E Export")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
@@ -1005,7 +1055,7 @@ struct LoupeComparisonSheet: View {
     }
 
     private var group: DuplicateGroup {
-        viewModel.groups.first(where: { $0.id == groupID }) ?? fallbackGroup
+        viewModel.group(withID: groupID) ?? fallbackGroup
     }
 
     private var keeper: CandidateAsset {
@@ -1158,6 +1208,10 @@ struct LoupeComparisonSheet: View {
             .frame(minWidth: 920, minHeight: 540)
         }
         .tint(EcosystemPalette.accent)
+        .onKeyPress(.space) {
+            dismiss()
+            return .handled
+        }
     }
 
     private func handleDrag(_ translation: CGSize) {

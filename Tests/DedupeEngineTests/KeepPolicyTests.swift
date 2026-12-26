@@ -116,4 +116,58 @@ struct KeepPolicyTests {
         #expect(stageable.map(\.id) == [jpg.id])
         #expect(group.reclaimableBytes(overrideKeeperID: nil, excludedAssetIDs: [webp.id], protectFavorites: true) == 500_000)
     }
+
+    @Test("KeepPolicy maintains strict total order when some copies lack EXIF creationDate and prefers dated copies")
+    func strictTotalOrderWithMissingCreationDate() {
+        let newerDated = CandidateAsset(
+            id: "1",
+            filename: "IMG_A.JPG",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 2_000_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_500)
+        )
+        let missingDate = CandidateAsset(
+            id: "2",
+            filename: "IMG_B.JPG",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 2_000_000,
+            creationDate: nil
+        )
+        let olderDated = CandidateAsset(
+            id: "3",
+            filename: "IMG_C.JPG",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 2_000_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_100)
+        )
+
+        let oldestPolicy = KeepPolicy(protectFavorites: true, timePreference: .oldest)
+        let perms: [[CandidateAsset]] = [
+            [newerDated, missingDate, olderDated],
+            [newerDated, olderDated, missingDate],
+            [missingDate, newerDated, olderDated],
+            [missingDate, olderDated, newerDated],
+            [olderDated, newerDated, missingDate],
+            [olderDated, missingDate, newerDated],
+        ]
+        for perm in perms {
+            let decision = oldestPolicy.selectDuplicatesToStage(in: perm)
+            #expect(decision.keeperID == "3")
+            #expect(decision.stageIDs == ["1", "2"])
+        }
+
+        // Even with a single dated copy vs a lower-ID undated copy, the dated copy must win
+        let singleDatedVsNil = oldestPolicy.selectDuplicatesToStage(in: [missingDate, olderDated])
+        #expect(singleDatedVsNil.keeperID == "3")
+
+        let newestPolicy = KeepPolicy(protectFavorites: true, timePreference: .newest)
+        for perm in perms {
+            let decision = newestPolicy.selectDuplicatesToStage(in: perm)
+            #expect(decision.keeperID == "1")
+            #expect(decision.stageIDs == ["3", "2"])
+        }
+    }
 }

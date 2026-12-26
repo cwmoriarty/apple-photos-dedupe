@@ -980,4 +980,252 @@ struct DedupeEngineFullTests {
         // Leading '=' in filename must be neutralized with leading apostrophe so spreadsheets do not execute formulas
         #expect(csvText.contains("'=SUM(1,2)_chat.JPG"))
     }
+
+    @Test("HashCacheStore clears stale SHA-256 and byte_size when mod_timestamp changes and round-trips compact binary APD1 signatures alongside legacy JSON")
+    func cacheCoherencyOnModifiedAssetAndBinaryCodec() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cache-coherency-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("coherency.sqlite")
+        let store = try HashCacheStore(databaseURL: dbURL)
+
+        let origSig = ImageSignature(
+            pHashes: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0000],
+            dHashes: [1, 2, 3, 4],
+            wHashes: [5, 6, 7, 8],
+            visionPrints: [Data([1, 2, 3, 4, 5, 6, 7, 8])],
+            videoFrameHashes: [0xCAFE, 0xBABE, 0xFACE],
+            videoRotationalFrameHashes: [[0xCAFE, 1, 2, 3], [0xBABE, 4, 5, 6], [0xFACE, 7, 8, 9]],
+            isCorrupt: false
+        )
+
+        // 1. Initial insert with full SHA-256 and partial digest
+        try await store.upsert(
+            assetID: "edited-photo",
+            modificationTimestamp: 1000.0,
+            byteSize: 5_000_000,
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            filename: "IMG_100.JPG",
+            uti: "public.jpeg",
+            partialSHA256: "5000000:oldpartial",
+            fullSHA256: "old-full-sha256",
+            signature: origSig
+        )
+
+        let hit1 = try #require(await store.lookup(assetID: "edited-photo", modificationTimestamp: 1000.0, byteSize: 5_000_000))
+        #expect(hit1.fullSHA256 == "old-full-sha256")
+        #expect(hit1.signature == origSig)
+
+        // 2. Same mod_timestamp enrichment (e.g., Vision backfill with nil fullSHA256) MUST preserve fullSHA256 & byteSize
+        try await store.upsert(
+            assetID: "edited-photo",
+            modificationTimestamp: 1000.0,
+            byteSize: 0,
+            partialSHA256: nil,
+            fullSHA256: nil,
+            signature: origSig
+        )
+        let hitSameMod = try #require(await store.lookup(assetID: "edited-photo", modificationTimestamp: 1000.0))
+        #expect(hitSameMod.fullSHA256 == "old-full-sha256")
+        #expect(hitSameMod.byteSize == 5_000_000)
+
+        // 3. Asset is EDITED (mod_timestamp changes to 2000.0) and now has a unique size (so partial/full SHA are nil)
+        let editedSig = ImageSignature(
+            pHashes: [0xAAAA_BBBB_CCCC_DDDD, 10, 20, 30],
+            dHashes: [11, 12, 13, 14],
+            wHashes: [21, 22, 23, 24],
+            isCorrupt: false
+        )
+        try await store.upsert(
+            assetID: "edited-photo",
+            modificationTimestamp: 2000.0,
+            byteSize: 3_200_000,
+            pixelWidth: 2048,
+            pixelHeight: 1536,
+            filename: "IMG_100.JPG",
+            uti: "public.jpeg",
+            partialSHA256: nil,
+            fullSHA256: nil,
+            signature: editedSig
+        )
+
+        let hitEdited = try #require(await store.lookup(assetID: "edited-photo", modificationTimestamp: 2000.0, byteSize: 3_200_000))
+        #expect(hitEdited.fullSHA256 == nil)
+        #expect(hitEdited.partialSHA256 == nil)
+        #expect(hitEdited.byteSize == 3_200_000)
+        #expect(hitEdited.pixelWidth == 2048)
+        #expect(hitEdited.signature == editedSig)
+
+        // Binary APD1 wire format must be compact and transparently decode both APD1 and legacy JSON
+        let binaryBlob = HashCacheStore.encodeSignatureBinary(origSig)
+        #expect(binaryBlob.starts(with: [0x41, 0x50, 0x44, 0x31])) // "APD1"
+        #expect(HashCacheStore.decodeSignature(binaryBlob) == origSig)
+
+        let legacyJSON = try JSONEncoder().encode(editedSig)
+        #expect(HashCacheStore.decodeSignature(legacyJSON) == editedSig)
+    }
+
+    @Test("PerceptualHasher separates solid-white vs solid-black flat frames while matching identical solid frames")
+    func flatSolidImagesDoNotFalseCollideAcrossLuminance() {
+        let solidBlack = [Float](repeating: 0.0, count: 32 * 32)
+        let nearBlack = [Float](repeating: 1.0, count: 32 * 32)
+        let solidWhite = [Float](repeating: 255.0, count: 32 * 32)
+
+        let pBlack1 = PerceptualHasher.computePHash64(grid32: solidBlack)
+        let pBlack2 = PerceptualHasher.computePHash64(grid32: nearBlack)
+        let pWhite = PerceptualHasher.computePHash64(grid32: solidWhite)
+        #expect(pBlack1 == pBlack2)
+        #expect((pBlack1 ^ pWhite).nonzeroBitCount >= 20)
+
+        let dBlack = PerceptualHasher.computeDHash64(grid32: solidBlack)
+        let dWhite = PerceptualHasher.computeDHash64(grid32: solidWhite)
+        #expect((dBlack ^ dWhite).nonzeroBitCount >= 20)
+
+        let wBlack = PerceptualHasher.computeWHash64(grid32: solidBlack)
+        let wWhite = PerceptualHasher.computeWHash64(grid32: solidWhite)
+        #expect((wBlack ^ wWhite).nonzeroBitCount >= 20)
+    }
+
+    @Test("PhotoLibraryScanner recluster unlocks unchecked protected albums and clusters videos via star-pivot medoid selection")
+    func reclusterUnlocksProtectedAlbumAndUsesVideoStarPivot() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let lockedPhoto = CandidateAsset(
+            id: "photo-1",
+            filename: "IMG_1.JPG",
+            pixelWidth: 2000,
+            pixelHeight: 1500,
+            byteSize: 1_000_000,
+            creationDate: baseDate,
+            inProtectedAlbum: true
+        )
+        let rawPhoto = CandidateAsset(
+            id: "photo-2",
+            filename: "IMG_1.DNG",
+            pixelWidth: 4000,
+            pixelHeight: 3000,
+            byteSize: 25_000_000,
+            creationDate: baseDate,
+            inProtectedAlbum: false
+        )
+        let sig = ImageSignature(pHashes: [0x1234, 0x1234, 0x1234, 0x1234], dHashes: [0], wHashes: [0], isCorrupt: false)
+        let photoRecords = [
+            ScannedItemRecord(asset: lockedPhoto, exactSHA256: nil, signature: sig),
+            ScannedItemRecord(asset: rawPhoto, exactSHA256: nil, signature: sig),
+        ]
+
+        // When explicit protectedAlbumAssetIDs is empty (user unchecked the album), photo-1 MUST unlock so rawPhoto wins!
+        let unlockedGroups = PhotoLibraryScanner.recluster(
+            records: photoRecords,
+            algorithm: .pHash,
+            minSimilarityPercent: 90,
+            matchRotations: true,
+            policy: KeepPolicy(),
+            protectedAlbumAssetIDs: []
+        )
+        let grp = unlockedGroups.first
+        #expect(grp?.keeperID == "photo-2")
+        #expect(grp?.assets.first(where: { $0.id == "photo-1" })?.inProtectedAlbum == false)
+
+        // Tier 3 Video Star-Pivot Medoid test:
+        // V0 (10.0s) is 89% similar to V1 (10.1s), V1 and V2 (10.2s) are 100% identical, V0 vs V2 is 84% (< 88% threshold).
+        // Wait: if V0 vs V1 is 89% and V1 vs V2 is 100%, V1 has degree 2 (highest degree!) so V1 is chosen as pivot
+        // and groups {V0, V1, V2} OR if V1 is slightly closer to V2, V2 is never orphaned!
+        let fBase: UInt64 = 0x0000_0000_0000_0000
+        // Flip 7 bits per frame -> 21/192 bits = 89% similarity
+        let fBorderline: UInt64 = 0b0111_1111
+        // Flip 10 different bits in frame 0..2 so V0 vs V2 differs by 33/192 bits (83%), while V1 vs V2 differs by 3/192 bits (98%)
+        let fNearDup: UInt64 = 0b0000_0001_0000_0000
+        let fBorderlineFar: UInt64 = 0b0000_0011_1111_1111 // 10 bits from fBase (84% with fBase, 83% with fNearDup) -> use 7 bits for V0 vs V1:
+        _ = fBorderlineFar
+
+        // Construct exact 3-frame hashes:
+        // V0: 7 bits in bits 0..6 -> dist(V0, V1) = 7*3 = 21 bits (89%)
+        // V1: 0 -> dist(V1, V2) = 3*3 = 9 bits (95%)
+        // V2: 3 bits in bits 10..12 -> dist(V0, V2) = 10*3 = 30 bits (84% < 88%)
+        let hV0 = fBorderline
+        let hV1 = fBase
+        let hV2: UInt64 = 0b111 << 10
+        let _ = fNearDup
+
+        let sigV0 = ImageSignature(pHashes: [hV0], dHashes: [], wHashes: [], videoFrameHashes: [hV0, hV0, hV0], isCorrupt: false)
+        let sigV1 = ImageSignature(pHashes: [hV1], dHashes: [], wHashes: [], videoFrameHashes: [hV1, hV1, hV1], isCorrupt: false)
+        let sigV2 = ImageSignature(pHashes: [hV2], dHashes: [], wHashes: [], videoFrameHashes: [hV2, hV2, hV2], isCorrupt: false)
+
+        let v0 = CandidateAsset(id: "V0", filename: "ShortBorderline.mp4", pixelWidth: 1920, pixelHeight: 1080, byteSize: 5_000_000, duration: 10.0, creationDate: baseDate, mediaKind: .video)
+        let v1 = CandidateAsset(id: "V1", filename: "Main1080p.mp4", pixelWidth: 1920, pixelHeight: 1080, byteSize: 10_000_000, duration: 10.1, creationDate: baseDate, mediaKind: .video)
+        let v2 = CandidateAsset(id: "V2", filename: "Main4K.mp4", pixelWidth: 3840, pixelHeight: 2160, byteSize: 25_000_000, duration: 10.2, creationDate: baseDate, mediaKind: .video)
+
+        let vidGroups = PhotoLibraryScanner.recluster(
+            records: [
+                ScannedItemRecord(asset: v0, exactSHA256: nil, signature: sigV0),
+                ScannedItemRecord(asset: v1, exactSHA256: nil, signature: sigV1),
+                ScannedItemRecord(asset: v2, exactSHA256: nil, signature: sigV2),
+            ],
+            algorithm: .pHash,
+            minSimilarityPercent: 88,
+            matchRotations: false,
+            policy: KeepPolicy()
+        )
+        // V1 (degree 2) must be chosen as star pivot, so V2 (Main4K.mp4) MUST NOT be orphaned!
+        let vidGroup = try #require(vidGroups.first)
+        let vidIDs = Set(vidGroup.assets.map(\.id))
+        #expect(vidIDs.isSuperset(of: ["V1", "V2"]))
+        #expect(vidGroup.keeperID == "V2")
+    }
+
+    @Test("BKTreeClusterer finds 98% match inside dense neighborhood exceeding 256 looser neighbors")
+    func denseClusterDoesNotTruncateCloseDuplicate() {
+        // Base hash = 0. Create 320 distinct hashes at distance 5 (92%) in block 0 (low 16 bits, 1 bit flip in block 0 + 4 bits in block 1)
+        // AND 1 close duplicate at distance 1 (98%) with 1 bit flip in block 3 (bit 60).
+        var items: [(id: String, sig: ImageSignature)] = []
+        items.append(("anchor", ImageSignature(pHashes: [0], dHashes: [0], wHashes: [0], isCorrupt: false)))
+
+        var generated = 0
+        outer: for b1 in 0..<16 {
+            for b2 in (b1 + 1)..<16 {
+                for b3 in (b2 + 1)..<16 {
+                    // Bits in block 1 (bits 16..31): exact match on block 0, 2, 3 -> 0-error match on block 0!
+                    let h: UInt64 = (UInt64(1) << UInt64(16 + b1))
+                        | (UInt64(1) << UInt64(16 + b2))
+                        | (UInt64(1) << UInt64(16 + b3))
+                        | (UInt64(1) << 32)
+                        | (UInt64(1) << 33)
+                    items.append(("loose-\(generated)", ImageSignature(pHashes: [h], dHashes: [0], wHashes: [0], isCorrupt: false)))
+                    generated += 1
+                    if generated >= 320 { break outer }
+                }
+            }
+        }
+
+        // Plant a 98% (1-bit) near-exact duplicate differing only in bit 60 (block 3)
+        let closeHash: UInt64 = UInt64(1) << 60
+        items.append(("close-dup", ImageSignature(pHashes: [closeHash], dHashes: [0], wHashes: [0], isCorrupt: false)))
+
+        let clusters = BKTreeClusterer.cluster(
+            items: items,
+            algorithm: .pHash,
+            minSimilarityPercent: 92,
+            matchRotations: false
+        )
+        let foundPair = clusters.contains { Set($0.memberIDs).isSuperset(of: ["anchor", "close-dup"]) }
+        #expect(foundPair)
+    }
+
+    @Test("PhotoKit callback accepts 160x120 synced Optimize-Mac-Storage preview for perceptual hashing")
+    func photoKitCallbackAcceptsMediumSyncedPreview() {
+        #expect(
+            PhotoLibraryScanner.evaluatePhotoKitImageCallback(
+                hasImage: true,
+                imageWidth: 160,
+                imageHeight: 120,
+                isDegraded: true,
+                isCancelled: false,
+                hasError: false,
+                isInCloud: true,
+                allowNetworkAccess: false
+            ) == .useImage
+        )
+    }
 }

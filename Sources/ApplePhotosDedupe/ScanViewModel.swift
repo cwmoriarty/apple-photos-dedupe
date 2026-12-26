@@ -85,7 +85,7 @@ final class ScanViewModel {
     var sortOrder: GroupSortOrder = .reclaimableBytes {
         didSet {
             UserDefaults.standard.set(sortOrder.rawValue, forKey: PrefKey.sortOrder)
-            groups = sortGroups(groups)
+            setGroups(sortGroups(groups))
         }
     }
     var protectedAlbumIDs: Set<String> = [] {
@@ -110,7 +110,7 @@ final class ScanViewModel {
 
     var selectedGroupID: String? {
         didSet {
-            if let g = groups.first(where: { $0.id == selectedGroupID }) {
+            if let id = selectedGroupID, let g = group(withID: id) {
                 selectedAnchorAssetID = activeKeeperID(for: g)
                 if sourceMode == .photosLibrary {
                     enrichSelectedGroupIfNeeded(g)
@@ -131,10 +131,12 @@ final class ScanViewModel {
     var photosAccessDenied = false
     var loupeCandidate: CandidateAsset?
     var confirmTrashSelectedGroup = false
+    private(set) var isModalPanelOpen = false
 
     private var selectedAnchorAssetID: String?
     @ObservationIgnored private var cachedRecords: [ScannedItemRecord] = []
     @ObservationIgnored private var recordIndexByID: [String: Int] = [:]
+    @ObservationIgnored private var groupIndexByID: [String: Int] = [:]
     private var protectedAlbumAssetIDs: Set<String> = []
     private var scanTask: Task<Void, Never>?
     private var reclusterTask: Task<Void, Never>?
@@ -198,9 +200,14 @@ final class ScanViewModel {
             && lastScanAllowedICloud != allowICloudDownloads
     }
 
+    func group(withID id: String) -> DuplicateGroup? {
+        guard let idx = groupIndexByID[id], idx < groups.count else { return nil }
+        return groups[idx]
+    }
+
     var selectedGroup: DuplicateGroup? {
         guard let id = selectedGroupID else { return groups.first }
-        return groups.first(where: { $0.id == id }) ?? groups.first
+        return group(withID: id) ?? groups.first
     }
 
     func activeKeeperID(for group: DuplicateGroup) -> String {
@@ -232,7 +239,8 @@ final class ScanViewModel {
     func stageableAssets(for group: DuplicateGroup) -> [CandidateAsset] {
         group.stageableAssets(
             overrideKeeperID: activeKeeperID(for: group),
-            excludedAssetIDs: excludedAssetIDs.union(stagedAssetIDs),
+            excludedAssetIDs: excludedAssetIDs,
+            stagedAssetIDs: stagedAssetIDs,
             protectFavorites: protectFavorites
         )
     }
@@ -240,7 +248,8 @@ final class ScanViewModel {
     func reclaimableBytes(for group: DuplicateGroup) -> Int64 {
         group.reclaimableBytes(
             overrideKeeperID: activeKeeperID(for: group),
-            excludedAssetIDs: excludedAssetIDs.union(stagedAssetIDs),
+            excludedAssetIDs: excludedAssetIDs,
+            stagedAssetIDs: stagedAssetIDs,
             protectFavorites: protectFavorites
         )
     }
@@ -332,7 +341,7 @@ final class ScanViewModel {
     func selectNextGroup() {
         guard !groups.isEmpty else { return }
         guard let currentID = selectedGroup?.id,
-              let idx = groups.firstIndex(where: { $0.id == currentID })
+              let idx = groupIndexByID[currentID]
         else {
             selectedGroupID = groups.first?.id
             return
@@ -344,7 +353,7 @@ final class ScanViewModel {
     func selectPreviousGroup() {
         guard !groups.isEmpty else { return }
         guard let currentID = selectedGroup?.id,
-              let idx = groups.firstIndex(where: { $0.id == currentID })
+              let idx = groupIndexByID[currentID]
         else {
             selectedGroupID = groups.first?.id
             return
@@ -382,7 +391,10 @@ final class ScanViewModel {
         panel.prompt = "Export Report"
         panel.message = "Save a dry-run duplicate report (\(format == .json ? "JSON" : "CSV")) before staging."
 
-        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        isModalPanelOpen = true
+        let response = panel.runModal()
+        isModalPanelOpen = false
+        guard response == .OK, let destURL = panel.url else { return }
         do {
             let report = buildCurrentExportReport()
             let data: Data
@@ -411,7 +423,10 @@ final class ScanViewModel {
         panel.allowsMultipleSelection = false
         panel.prompt = "Select Folder"
         panel.message = "Choose a folder of photos or videos to scan for duplicates."
-        if panel.runModal() == .OK, let url = panel.url {
+        isModalPanelOpen = true
+        let response = panel.runModal()
+        isModalPanelOpen = false
+        if response == .OK, let url = panel.url {
             selectedFolderURL = url
             resetResults()
         }
@@ -502,7 +517,7 @@ final class ScanViewModel {
                 self.lastScanAllowedICloud = (mode == .photosLibrary) ? allowNet : nil
                 self.setCachedRecords(session.records)
                 let ordered = self.sortGroups(session.groups)
-                self.groups = ordered
+                self.setGroups(ordered)
                 self.recomputeTotals()
                 self.scannedAssetCount = session.scannedCount
                 self.cacheHitCount = session.cacheHitCount
@@ -633,7 +648,10 @@ final class ScanViewModel {
         }
 
         if let loaded {
-            let cost = max(1024, Int(loaded.size.width * loaded.size.height * 4))
+            let rep = loaded.representations.first
+            let pxW = (rep?.pixelsWide ?? 0) > 0 ? rep!.pixelsWide : Int(loaded.size.width)
+            let pxH = (rep?.pixelsHigh ?? 0) > 0 ? rep!.pixelsHigh : Int(loaded.size.height)
+            let cost = max(1024, pxW * pxH * 4)
             thumbnailCache.setObject(loaded, forKey: cacheKey, cost: cost)
         }
         return loaded
@@ -662,11 +680,13 @@ final class ScanViewModel {
                 }
                 return nil
             }
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) else { return nil }
             let opts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true,
             ]
             guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
             return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -744,18 +764,30 @@ final class ScanViewModel {
     }
 
     private func loadPhotoKitThumbnail(localIdentifier: String, targetPixelSize: Int) async -> NSImage? {
+        let allowNet = allowICloudDownloads
+        return await Self.fetchPhotoKitThumbnail(
+            localIdentifier: localIdentifier,
+            targetPixelSize: targetPixelSize,
+            allowNetworkAccess: allowNet
+        )
+    }
+
+    private nonisolated static func fetchPhotoKitThumbnail(
+        localIdentifier: String,
+        targetPixelSize: Int,
+        allowNetworkAccess: Bool
+    ) async -> NSImage? {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let phAsset = fetched.firstObject else { return nil }
 
-        let allowNet = allowICloudDownloads
         let opts = PHImageRequestOptions()
         opts.deliveryMode = .highQualityFormat
         opts.resizeMode = .fast
-        opts.isNetworkAccessAllowed = allowNet
+        opts.isNetworkAccessAllowed = allowNetworkAccess
 
         let gate = ThumbnailRequestGate()
         let watchdog = Task {
-            try? await Task.sleep(for: .seconds(allowNet ? 45 : 12))
+            try? await Task.sleep(for: .seconds(allowNetworkAccess ? 45 : 12))
             gate.cancelOrTimeout(useFallback: true)
         }
         defer { watchdog.cancel() }
@@ -778,7 +810,7 @@ final class ScanViewModel {
                         gate.finish(nil)
                         return
                     }
-                    if !degraded || (inCloud && !allowNet) || hasError || image == nil {
+                    if !degraded || (inCloud && !allowNetworkAccess) || hasError || image == nil {
                         gate.finish(image)
                     } else {
                         gate.storeFallback(image)
@@ -797,7 +829,7 @@ final class ScanViewModel {
         reclusterTask?.cancel()
         enrichGroupTask?.cancel()
         setCachedRecords([])
-        groups = []
+        setGroups([])
         totalStageableCount = 0
         totalReclaimableBytes = 0
         preferredKeeperAssetIDs = []
@@ -881,9 +913,27 @@ final class ScanViewModel {
         scheduleRecluster(debounced: false)
     }
 
+    private final class ReclusterCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            let val = cancelled
+            lock.unlock()
+            return val
+        }
+    }
+
     private func scheduleRecluster(debounced: Bool) {
         guard !cachedRecords.isEmpty else {
-            groups = []
+            setGroups([])
             selectedGroupID = nil
             return
         }
@@ -894,7 +944,7 @@ final class ScanViewModel {
         let minSim = Int(similarity.rounded())
         let rot = matchRotations
         let policy = currentPolicy
-        let lockedIDs = protectedAlbumAssetIDs
+        let lockedIDs: Set<String>? = (sourceMode == .photosLibrary) ? protectedAlbumAssetIDs : nil
 
         reclusterTask = Task { [weak self] in
             if debounced {
@@ -902,25 +952,31 @@ final class ScanViewModel {
             }
             guard !Task.isCancelled else { return }
 
-            let computed = await Task.detached(priority: .userInitiated) {
-                PhotoLibraryScanner.recluster(
-                    records: recordsSnapshot,
-                    algorithm: algo,
-                    minSimilarityPercent: minSim,
-                    matchRotations: rot,
-                    policy: policy,
-                    protectedAlbumAssetIDs: lockedIDs
-                )
-            }.value
+            let cancelFlag = ReclusterCancelFlag()
+            let computed = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) {
+                    PhotoLibraryScanner.recluster(
+                        records: recordsSnapshot,
+                        algorithm: algo,
+                        minSimilarityPercent: minSim,
+                        matchRotations: rot,
+                        policy: policy,
+                        protectedAlbumAssetIDs: lockedIDs,
+                        isCancelled: { cancelFlag.isCancelled }
+                    )
+                }.value
+            } onCancel: {
+                cancelFlag.cancel()
+            }
 
             guard let self, !Task.isCancelled else { return }
             let sorted = self.sortGroups(computed)
             let previousID = self.selectedGroupID
             let anchorAsset = self.selectedAnchorAssetID
 
-            self.groups = sorted
+            self.setGroups(sorted)
             self.recomputeTotals()
-            if let previousID, sorted.contains(where: { $0.id == previousID }) {
+            if let previousID, self.groupIndexByID[previousID] != nil {
                 self.selectedGroupID = previousID
             } else if let anchorAsset,
                       let matching = sorted.first(where: { grp in grp.assets.contains(where: { $0.id == anchorAsset }) })
@@ -935,13 +991,15 @@ final class ScanViewModel {
     private func recomputeTotals() {
         var count = 0
         var bytes: Int64 = 0
-        let excluded = excludedAssetIDs.union(stagedAssetIDs)
+        let excluded = excludedAssetIDs
+        let staged = stagedAssetIDs
         let protectFav = protectFavorites
         for group in groups {
             let keeper = activeKeeperID(for: group)
             for asset in group.assets {
                 guard asset.id != keeper else { continue }
-                if excluded.contains(asset.id) { continue }
+                if !excluded.isEmpty && excluded.contains(asset.id) { continue }
+                if !staged.isEmpty && staged.contains(asset.id) { continue }
                 if asset.inProtectedAlbum { continue }
                 if protectFav && asset.isFavorite { continue }
                 count += 1
@@ -950,6 +1008,16 @@ final class ScanViewModel {
         }
         totalStageableCount = count
         totalReclaimableBytes = bytes
+    }
+
+    private func setGroups(_ newGroups: [DuplicateGroup]) {
+        groups = newGroups
+        var map: [String: Int] = [:]
+        map.reserveCapacity(newGroups.count)
+        for (idx, grp) in newGroups.enumerated() {
+            map[grp.id] = idx
+        }
+        groupIndexByID = map
     }
 
     private func setCachedRecords(_ newRecords: [ScannedItemRecord]) {
@@ -1009,7 +1077,7 @@ final class ScanViewModel {
                 self.cachedRecords[idx] = ScannedItemRecord(asset: updatedAsset, exactSHA256: newSHA, signature: rec.signature)
             }
 
-            if let gIdx = self.groups.firstIndex(where: { $0.id == targetGroupID }) {
+            if let gIdx = self.groupIndexByID[targetGroupID], gIdx < self.groups.count {
                 let oldGroup = self.groups[gIdx]
                 let rawUpdatedAssets = oldGroup.assets.map { a -> CandidateAsset in
                     guard let info = enriched[a.id], info.byteSize > 0 else { return a }
@@ -1065,7 +1133,8 @@ final class ScanViewModel {
 
     private func sortGroups(_ input: [DuplicateGroup]) -> [DuplicateGroup] {
         guard input.count > 1 else { return input }
-        let excluded = excludedAssetIDs.union(stagedAssetIDs)
+        let excluded = excludedAssetIDs
+        let staged = stagedAssetIDs
         let protectFav = protectFavorites
 
         func bytesFor(_ g: DuplicateGroup) -> Int64 {
@@ -1073,7 +1142,11 @@ final class ScanViewModel {
             var sum: Int64 = 0
             for a in g.assets {
                 guard a.id != keeper else { continue }
-                if excluded.contains(a.id) || a.inProtectedAlbum || (protectFav && a.isFavorite) { continue }
+                if (!excluded.isEmpty && excluded.contains(a.id))
+                    || (!staged.isEmpty && staged.contains(a.id))
+                    || a.inProtectedAlbum
+                    || (protectFav && a.isFavorite)
+                { continue }
                 sum += max(0, a.byteSize)
             }
             return sum

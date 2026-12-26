@@ -210,7 +210,7 @@ public enum BKTreeClusterer {
             }
         }
         let edgeBuckets = EdgeBuckets(count: actualChunks)
-        let maxNeighborsPerNode = 256
+        let maxNeighborsPerNode = 2_048
 
         nodes.withUnsafeBufferPointer { nodesBuf in
             guard let nodesBase = nodesBuf.baseAddress else { return }
@@ -284,6 +284,8 @@ public enum BKTreeClusterer {
                                     }
 
                                     let rotCount = node.rotCount
+                                    // Pass 0: Probe all 0-error exact block matches across all rotations & tables first
+                                    // so close duplicates (1-3 bits) are always prioritized before looser 1-bit/2-bit probes.
                                     var rotIdx = 0
                                     while rotIdx < rotCount {
                                         let qHash: UInt64
@@ -293,15 +295,30 @@ public enum BKTreeClusterer {
                                         case 2: qHash = node.h2
                                         default: qHash = node.h3
                                         }
-
                                         var tIdx = 0
                                         while tIdx < tableCount {
                                             let table = viewsPtr[tIdx]
                                             let baseBucket = Int((qHash >> table.shift) & table.mask)
-
                                             scanRawBucket(baseBucket, qHash, table)
+                                            tIdx &+= 1
+                                        }
+                                        rotIdx &+= 1
+                                    }
 
-                                            if maxBlockErrors >= 1 && foundCount < maxNeighborsPerNode {
+                                    if maxBlockErrors >= 1 && foundCount < maxNeighborsPerNode {
+                                        rotIdx = 0
+                                        while rotIdx < rotCount && foundCount < maxNeighborsPerNode {
+                                            let qHash: UInt64
+                                            switch rotIdx {
+                                            case 0: qHash = node.h0
+                                            case 1: qHash = node.h1
+                                            case 2: qHash = node.h2
+                                            default: qHash = node.h3
+                                            }
+                                            var tIdx = 0
+                                            while tIdx < tableCount && foundCount < maxNeighborsPerNode {
+                                                let table = viewsPtr[tIdx]
+                                                let baseBucket = Int((qHash >> table.shift) & table.mask)
                                                 var bit = 0
                                                 let width = table.width
                                                 while bit < width {
@@ -309,9 +326,26 @@ public enum BKTreeClusterer {
                                                     if foundCount >= maxNeighborsPerNode { break }
                                                     bit &+= 1
                                                 }
+                                                tIdx &+= 1
                                             }
+                                            rotIdx &+= 1
+                                        }
+                                    }
 
-                                            if maxBlockErrors >= 2 && foundCount < maxNeighborsPerNode {
+                                    if maxBlockErrors >= 2 && foundCount < maxNeighborsPerNode {
+                                        rotIdx = 0
+                                        while rotIdx < rotCount && foundCount < maxNeighborsPerNode {
+                                            let qHash: UInt64
+                                            switch rotIdx {
+                                            case 0: qHash = node.h0
+                                            case 1: qHash = node.h1
+                                            case 2: qHash = node.h2
+                                            default: qHash = node.h3
+                                            }
+                                            var tIdx = 0
+                                            while tIdx < tableCount && foundCount < maxNeighborsPerNode {
+                                                let table = viewsPtr[tIdx]
+                                                let baseBucket = Int((qHash >> table.shift) & table.mask)
                                                 var b1 = 0
                                                 let width = table.width
                                                 outer: while b1 < width {
@@ -324,10 +358,10 @@ public enum BKTreeClusterer {
                                                     }
                                                     b1 &+= 1
                                                 }
+                                                tIdx &+= 1
                                             }
-                                            tIdx &+= 1
+                                            rotIdx &+= 1
                                         }
-                                        rotIdx &+= 1
                                     }
 
                                     var k = 0
@@ -897,5 +931,165 @@ public enum BKTreeClusterer {
             b4: bandBits[4],
             b5: bandBits[5]
         )
+    }
+
+    // MARK: - Tier 3 Video Keyframe Clustering (Flat Register XOR + Star-Pivot Medoid Partitioning)
+
+    private struct FlatVideoSig: Sendable {
+        let duration: Double
+        let frameCount: UInt8
+        let rotCount: UInt8
+        // Up to 3 sampled keyframes x 4 dihedral rotations packed inline (zero heap indirection).
+        let f0r0: UInt64; let f0r1: UInt64; let f0r2: UInt64; let f0r3: UInt64
+        let f1r0: UInt64; let f1r1: UInt64; let f1r2: UInt64; let f1r3: UInt64
+        let f2r0: UInt64; let f2r1: UInt64; let f2r2: UInt64; let f2r3: UInt64
+
+        init(duration: Double, sig: ImageSignature) {
+            self.duration = duration
+            let frames = sig.videoRotationalFrameHashes
+            let fc = min(3, frames.count)
+            self.frameCount = UInt8(fc)
+            let rc: Int = fc > 0 ? frames.prefix(fc).map(\.count).min() ?? 0 : 0
+            self.rotCount = UInt8(min(4, rc))
+
+            func val(_ f: Int, _ r: Int) -> UInt64 {
+                guard f < frames.count, r < frames[f].count else { return 0 }
+                return frames[f][r]
+            }
+            self.f0r0 = val(0, 0); self.f0r1 = val(0, 1); self.f0r2 = val(0, 2); self.f0r3 = val(0, 3)
+            self.f1r0 = val(1, 0); self.f1r1 = val(1, 1); self.f1r2 = val(1, 2); self.f1r3 = val(1, 3)
+            self.f2r0 = val(2, 0); self.f2r1 = val(2, 1); self.f2r2 = val(2, 2); self.f2r3 = val(2, 3)
+        }
+
+        @inline(__always)
+        static func similarityPercent(_ a: FlatVideoSig, _ b: FlatVideoSig, matchRotations: Bool) -> Int {
+            let count = Int(min(a.frameCount, b.frameCount))
+            guard count > 0 else { return 0 }
+            let maxBits = count * 64
+
+            @inline(__always)
+            func dirBest(_ canon: FlatVideoSig, _ rot: FlatVideoSig) -> Int {
+                let maxR = matchRotations ? Int(rot.rotCount) : 1
+                var best = (canon.f0r0 ^ rot.f0r0).nonzeroBitCount
+                if count >= 2 { best &+= (canon.f1r0 ^ rot.f1r0).nonzeroBitCount }
+                if count >= 3 { best &+= (canon.f2r0 ^ rot.f2r0).nonzeroBitCount }
+                if maxR <= 1 { return best }
+
+                var d1 = (canon.f0r0 ^ rot.f0r1).nonzeroBitCount
+                if count >= 2 { d1 &+= (canon.f1r0 ^ rot.f1r1).nonzeroBitCount }
+                if count >= 3 { d1 &+= (canon.f2r0 ^ rot.f2r1).nonzeroBitCount }
+                if d1 < best { best = d1 }
+
+                if maxR >= 3 {
+                    var d2 = (canon.f0r0 ^ rot.f0r2).nonzeroBitCount
+                    if count >= 2 { d2 &+= (canon.f1r0 ^ rot.f1r2).nonzeroBitCount }
+                    if count >= 3 { d2 &+= (canon.f2r0 ^ rot.f2r2).nonzeroBitCount }
+                    if d2 < best { best = d2 }
+                }
+                if maxR >= 4 {
+                    var d3 = (canon.f0r0 ^ rot.f0r3).nonzeroBitCount
+                    if count >= 2 { d3 &+= (canon.f1r0 ^ rot.f1r3).nonzeroBitCount }
+                    if count >= 3 { d3 &+= (canon.f2r0 ^ rot.f2r3).nonzeroBitCount }
+                    if d3 < best { best = d3 }
+                }
+                return best
+            }
+
+            let d1 = dirBest(a, b)
+            let d2 = matchRotations ? dirBest(b, a) : d1
+            let bestBits = min(d1, d2)
+            return Int(((Double(maxBits - bestBits) / Double(maxBits)) * 100.0).rounded())
+        }
+    }
+
+    /// Clusters videos using a duration-sorted sliding window with unboxed register XOR/popcount
+    /// and star-pivot medoid partitioning (preventing shorter borderline clips from stealing 100% duplicate pairs).
+    public static func clusterVideos(
+        items: [(id: String, duration: TimeInterval, sig: ImageSignature)],
+        minSimilarityPercent: Int,
+        matchRotations: Bool,
+        isCancelled: (@Sendable () -> Bool)? = nil
+    ) -> [SignatureCluster] {
+        let clampedMinSim = max(1, min(100, minSimilarityPercent))
+        let valid = items
+            .filter { !$0.sig.isCorrupt && !$0.sig.isSkippedICloud && !$0.sig.videoRotationalFrameHashes.isEmpty }
+            .sorted { lhs, rhs in
+                if lhs.duration != rhs.duration { return lhs.duration < rhs.duration }
+                return lhs.id < rhs.id
+            }
+        let n = valid.count
+        guard n >= 2 else { return [] }
+
+        let flatSigs: [FlatVideoSig] = valid.map { FlatVideoSig(duration: $0.duration, sig: $0.sig) }
+        let workerCount = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+        let chunkSize = max(32, (n + workerCount * 4 - 1) / (workerCount * 4))
+        let chunks = max(1, (n + chunkSize - 1) / chunkSize)
+
+        final class EdgeBuckets: @unchecked Sendable {
+            var buckets: [[Edge]]
+            init(count: Int) { self.buckets = Array(repeating: [], count: count) }
+        }
+        let edgeBuckets = EdgeBuckets(count: chunks)
+
+        flatSigs.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            final class PtrBox: @unchecked Sendable {
+                let ptr: UnsafePointer<FlatVideoSig>
+                init(_ ptr: UnsafePointer<FlatVideoSig>) { self.ptr = ptr }
+            }
+            let ptrBox = PtrBox(ptr)
+
+            DispatchQueue.concurrentPerform(iterations: chunks) { chunkIdx in
+                let start = chunkIdx * chunkSize
+                let end = min(n, start + chunkSize)
+                guard start < end else { return }
+                let sigs = ptrBox.ptr
+                var local: [Edge] = []
+
+                var i = start
+                while i < end {
+                    if (i & 0x3F) == 0 && (isCancelled?() == true) { return }
+                    let a = sigs[i]
+                    let durA = a.duration
+                    let maxReachableDur = max(durA + 1.5, durA / 0.92)
+                    var j = i &+ 1
+                    while j < n {
+                        let b = sigs[j]
+                        if b.duration > maxReachableDur { break }
+                        let tol = max(1.5, max(durA, b.duration) * 0.08)
+                        if abs(durA - b.duration) <= tol {
+                            let sim = FlatVideoSig.similarityPercent(a, b, matchRotations: matchRotations)
+                            if sim >= clampedMinSim {
+                                local.append(Edge(u: Int32(i), v: Int32(j), sim: UInt8(sim)))
+                            }
+                        }
+                        j &+= 1
+                    }
+                    i &+= 1
+                }
+                edgeBuckets.buckets[chunkIdx] = local
+            }
+        }
+
+        if isCancelled?() == true { return [] }
+
+        var adjacency: [[Int: Int]] = Array(repeating: [:], count: n)
+        for bucket in edgeBuckets.buckets {
+            for e in bucket {
+                let u = Int(e.u)
+                let v = Int(e.v)
+                let sim = Int(e.sim)
+                adjacency[u][v] = sim
+                adjacency[v][u] = sim
+            }
+        }
+
+        var nodes: [UniqueNode] = []
+        nodes.reserveCapacity(n)
+        for i in 0..<n {
+            nodes.append(UniqueNode(h0: 0, h1: 0, h2: 0, h3: 0, rotCount: 1, memberIndices: [i]))
+        }
+        let validPairs = valid.map { ($0.id, $0.sig) }
+        return partitionUniqueNodesIntoStarClusters(validItems: validPairs, nodes: nodes, adjacency: adjacency)
     }
 }

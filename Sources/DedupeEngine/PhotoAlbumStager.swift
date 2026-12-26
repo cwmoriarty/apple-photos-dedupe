@@ -50,10 +50,12 @@ public actor PhotoAlbumStager {
             guard let title = collection.localizedTitle,
                   title != Self.defaultAlbumTitle
             else { return }
+            let rawEst = collection.estimatedAssetCount
+            let safeEst = (rawEst == NSNotFound) ? 0 : max(0, rawEst)
             result.append(UserAlbumInfo(
                 id: collection.localIdentifier,
                 title: title,
-                estimatedCount: max(0, collection.estimatedAssetCount)
+                estimatedCount: safeEst
             ))
         }
         return result.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -84,8 +86,11 @@ public actor PhotoAlbumStager {
 
         let existingFetch = PHAsset.fetchAssets(in: album, options: nil)
         var existingIDs = Set<String>()
-        existingFetch.enumerateObjects { asset, _, _ in
-            existingIDs.insert(asset.localIdentifier)
+        existingIDs.reserveCapacity(max(0, existingFetch.count))
+        autoreleasepool {
+            existingFetch.enumerateObjects { asset, _, _ in
+                existingIDs.insert(asset.localIdentifier)
+            }
         }
 
         let uniqueNewIDs = Array(Set(assetIdentifiers).subtracting(existingIDs))
@@ -96,7 +101,9 @@ public actor PhotoAlbumStager {
         while start < uniqueNewIDs.count {
             let end = min(start + Self.batchSize, uniqueNewIDs.count)
             let chunk = Array(uniqueNewIDs[start..<end])
-            let assetsToAdd = PHAsset.fetchAssets(withLocalIdentifiers: chunk, options: nil)
+            let assetsToAdd = autoreleasepool {
+                PHAsset.fetchAssets(withLocalIdentifiers: chunk, options: nil)
+            }
             if assetsToAdd.count > 0 {
                 try await PHPhotoLibrary.shared().performChanges {
                     if let req = PHAssetCollectionChangeRequest(for: album) {

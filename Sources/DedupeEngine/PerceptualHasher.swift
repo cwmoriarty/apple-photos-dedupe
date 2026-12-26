@@ -73,13 +73,17 @@ public enum ExactHasher {
 
 public enum PerceptualHasher {
     private static let gridSize = 32
-    private static let dctBasis: [Float] = {
+    private static let calibratedGraySpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.genericGrayGamma2_2) ?? CGColorSpaceCreateDeviceGray()
+
+    /// Top 8 rows (8 x 32) of the 32x32 orthonormal Type-II DCT basis.
+    private static let dctBasisTop8: [Float] = {
         let n = gridSize
-        var matrix = [Float](repeating: 0, count: n * n)
+        var matrix = [Float](repeating: 0, count: 8 * n)
         let invN = 1.0 / Float(n)
         let scale0 = sqrt(invN)
         let scaleK = sqrt(2.0 * invN)
-        for u in 0..<n {
+        for u in 0..<8 {
             let alpha = (u == 0) ? scale0 : scaleK
             for x in 0..<n {
                 let angle = Float.pi * (2.0 * Float(x) + 1.0) * Float(u) / (2.0 * Float(n))
@@ -89,15 +93,53 @@ public enum PerceptualHasher {
         return matrix
     }()
 
-    private static let dctBasisTransposed: [Float] = {
+    /// First 9 columns (32 x 9) of the transposed 32x32 Type-II DCT basis (covers u in 0..<8, v in 0..<9 including AC (0,8)).
+    private static let dctBasisTransposedTop9: [Float] = {
         let n = gridSize
-        var transposed = [Float](repeating: 0, count: n * n)
-        for r in 0..<n {
-            for c in 0..<n {
-                transposed[c * n + r] = dctBasis[r * n + c]
+        var transposed = [Float](repeating: 0, count: n * 9)
+        let invN = 1.0 / Float(n)
+        let scale0 = sqrt(invN)
+        let scaleK = sqrt(2.0 * invN)
+        for v in 0..<9 {
+            let alpha = (v == 0) ? scale0 : scaleK
+            for y in 0..<n {
+                let angle = Float.pi * (2.0 * Float(y) + 1.0) * Float(v) / (2.0 * Float(n))
+                transposed[y * 9 + v] = alpha * cos(angle)
             }
         }
         return transposed
+    }()
+
+    private struct DHashSpan: Sendable {
+        let startX: Int
+        let endX: Int
+        let weights: [Float]
+        let invTotalWeight: Float
+    }
+
+    /// Precomputed 9 horizontal fractional box-integration spans mapping 32 columns onto 9 equal-area cells.
+    private static let dHashXSpans: [DHashSpan] = {
+        let n = gridSize
+        let nFloat = Float(n)
+        return (0..<9).map { rx in
+            let fx0 = Float(rx) * nFloat / 9.0
+            let fx1 = Float(rx + 1) * nFloat / 9.0
+            let ix0 = Int(floor(fx0))
+            let ix1 = min(n, Int(ceil(fx1)))
+            var weights: [Float] = []
+            var total: Float = 0
+            for x in ix0..<ix1 {
+                let overlap = max(0, min(fx1, Float(x + 1)) - max(fx0, Float(x)))
+                weights.append(overlap)
+                total += overlap
+            }
+            return DHashSpan(
+                startX: ix0,
+                endX: ix1,
+                weights: weights,
+                invTotalWeight: 1.0 / max(1e-6, total * 4.0)
+            )
+        }
     }()
 
     /// Reads EXIF-normalized pixel dimensions from image headers without decoding pixel payloads.
@@ -135,10 +177,11 @@ public enum PerceptualHasher {
             return .corrupt
         }
 
+        let decodeMaxPx = computeVisionPrint ? 512 : 256
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceThumbnailMaxPixelSize: decodeMaxPx,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
@@ -163,10 +206,11 @@ public enum PerceptualHasher {
         var width = dims.width
         var height = dims.height
 
+        let decodeMaxPx = computeVisionPrint ? 512 : 256
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceThumbnailMaxPixelSize: decodeMaxPx,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
@@ -303,14 +347,13 @@ public enum PerceptualHasher {
     private static func rasterizeGrayscale32x32(_ cgImage: CGImage) -> [Float]? {
         let n = gridSize
         var pixels = [UInt8](repeating: 0, count: n * n)
-        let graySpace = CGColorSpaceCreateDeviceGray()
         guard let ctx = CGContext(
             data: &pixels,
             width: n,
             height: n,
             bitsPerComponent: 8,
             bytesPerRow: n,
-            space: graySpace,
+            space: calibratedGraySpace,
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else {
             return nil
@@ -321,6 +364,25 @@ public enum PerceptualHasher {
         var floats = [Float](repeating: 0, count: n * n)
         vDSP_vfltu8(pixels, 1, &floats, 1, vDSP_Length(n * n))
         return floats
+    }
+
+    /// Detects featureless solid-color grids (dynamic range < 2.0/255) and returns a deterministic quantized
+    /// luminance hash so pure black and pure white frames never collapse onto 0x0000_0000_0000_0000.
+    private static func flatSolidColorHash64(grid32: [Float], salt: UInt64) -> UInt64? {
+        var minVal: Float = 0
+        var maxVal: Float = 0
+        vDSP_minv(grid32, 1, &minVal, vDSP_Length(grid32.count))
+        vDSP_maxv(grid32, 1, &maxVal, vDSP_Length(grid32.count))
+        guard (maxVal - minVal) < 2.0 else { return nil }
+
+        var mean: Float = 0
+        vDSP_meanv(grid32, 1, &mean, vDSP_Length(grid32.count))
+        let clamped = max(0.0, min(255.0, mean))
+        let bucket = UInt64(min(15, Int(clamped / 16.0)))
+        var z = (bucket &+ 1) &* 0x9E37_79B9_7F4A_7C15 ^ salt
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 
     private static func dihedralRotations32x32(_ g0: [Float]) -> [[Float]] {
@@ -341,20 +403,25 @@ public enum PerceptualHasher {
     }
 
     /// 64-bit 2D Type-II DCT perceptual hash over 64 pure AC coefficients (excluding DC [0,0]).
+    /// Uses truncated (8x32) * (32x32) * (32x9) vDSP multiplication (6.24x fewer FLOPs, bit-identical AC output).
     internal static func computePHash64(grid32: [Float]) -> UInt64 {
+        if let flatHash = flatSolidColorHash64(grid32: grid32, salt: 0x5048_4153_485F_3031) {
+            return flatHash
+        }
         let n = gridSize
-        var temp = [Float](repeating: 0, count: n * n)
-        var dct = [Float](repeating: 0, count: n * n)
+        var temp = [Float](repeating: 0, count: 8 * n)
+        var dct = [Float](repeating: 0, count: 8 * 9)
 
-        vDSP_mmul(dctBasis, 1, grid32, 1, &temp, 1, vDSP_Length(n), vDSP_Length(n), vDSP_Length(n))
-        vDSP_mmul(temp, 1, dctBasisTransposed, 1, &dct, 1, vDSP_Length(n), vDSP_Length(n), vDSP_Length(n))
+        vDSP_mmul(dctBasisTop8, 1, grid32, 1, &temp, 1, 8, vDSP_Length(n), vDSP_Length(n))
+        vDSP_mmul(temp, 1, dctBasisTransposedTop9, 1, &dct, 1, 8, 9, vDSP_Length(n))
 
         var ac = [Float]()
         ac.reserveCapacity(64)
         for u in 0..<8 {
+            let rowBase = u * 9
             for v in 0..<8 {
                 if u == 0 && v == 0 { continue }
-                ac.append(dct[u * n + v])
+                ac.append(dct[rowBase + v])
             }
         }
         // Include (0, 8) as the 64th pure AC coefficient so DC [0,0] never enters the 64-bit digest.
@@ -371,41 +438,38 @@ public enum PerceptualHasher {
         return bits
     }
 
-    /// 64-bit horizontal gradient hash downsampled onto 9x8 cells using uniform fractional box integration.
+    /// 64-bit horizontal gradient hash downsampled onto 9x8 cells using precomputed fractional box integration.
     internal static func computeDHash64(grid32: [Float]) -> UInt64 {
+        if let flatHash = flatSolidColorHash64(grid32: grid32, salt: 0x4448_4153_485F_3031) {
+            return flatHash
+        }
         let n = gridSize
-        let nFloat = Float(n)
         var grid9x8 = [Float](repeating: 0, count: 9 * 8)
 
         for ry in 0..<8 {
             let y0 = ry * 4
             let y1 = y0 + 4
             for rx in 0..<9 {
-                let fx0 = Float(rx) * nFloat / 9.0
-                let fx1 = Float(rx + 1) * nFloat / 9.0
-                let ix0 = Int(floor(fx0))
-                let ix1 = min(n, Int(ceil(fx1)))
-
+                let span = dHashXSpans[rx]
                 var weightedSum: Float = 0
-                var totalWeight: Float = 0
                 for y in y0..<y1 {
-                    for x in ix0..<ix1 {
-                        let overlap = max(0, min(fx1, Float(x + 1)) - max(fx0, Float(x)))
-                        if overlap > 0 {
-                            weightedSum += grid32[y * n + x] * overlap
-                            totalWeight += overlap
-                        }
+                    let rowBase = y * n
+                    var wIdx = 0
+                    for x in span.startX..<span.endX {
+                        weightedSum += grid32[rowBase + x] * span.weights[wIdx]
+                        wIdx += 1
                     }
                 }
-                grid9x8[ry * 9 + rx] = weightedSum / max(1e-6, totalWeight)
+                grid9x8[ry * 9 + rx] = weightedSum * span.invTotalWeight
             }
         }
 
         var bits: UInt64 = 0
         var bitIndex: UInt64 = 0
         for ry in 0..<8 {
+            let rowBase = ry * 9
             for rx in 0..<8 {
-                if (grid9x8[ry * 9 + rx] - grid9x8[ry * 9 + rx + 1]) > 0.25 {
+                if (grid9x8[rowBase + rx] - grid9x8[rowBase + rx + 1]) > 0.25 {
                     bits |= (UInt64(1) << bitIndex)
                 }
                 bitIndex += 1
@@ -416,6 +480,9 @@ public enum PerceptualHasher {
 
     /// 64-bit 2D Haar wavelet hash (2 decomposition levels: 32x32 -> 16x16 -> 8x8 LL approximation subband).
     internal static func computeWHash64(grid32: [Float]) -> UInt64 {
+        if let flatHash = flatSolidColorHash64(grid32: grid32, salt: 0x5748_4153_485F_3031) {
+            return flatHash
+        }
         func haarStep2D(_ input: [Float], size: Int) -> [Float] {
             let half = size / 2
             var rowPass = [Float](repeating: 0, count: size * half)
@@ -452,6 +519,7 @@ public enum PerceptualHasher {
         var prints: [Data] = []
         prints.reserveCapacity(4)
         for orientation in orientations {
+            if Task.isCancelled { return [] }
             if let data = extractSingleVisionFeaturePrint(cgImage, orientation: orientation) {
                 prints.append(data)
             }
@@ -605,6 +673,7 @@ public enum VideoKeyframeHasher {
             var primarySig: ImageSignature?
 
             for frac in sampleFractions {
+                if Task.isCancelled { return (.skippedICloud, seconds, width, height) }
                 let time = CMTime(seconds: seconds * frac, preferredTimescale: 600)
                 if let (cgImage, _) = try? await generator.image(at: time) {
                     let sig = PerceptualHasher.analyzeCGImage(cgImage, computeVisionPrint: false)

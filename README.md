@@ -19,9 +19,9 @@ brew install --cask cwmoriarty/tap/apple-photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`apple-photos-dedupe-1.0.4.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+1. Download **`apple-photos-dedupe-1.0.5.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
 2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
-3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, pressing `Space` for **Loupe Compare**, `K` to **Skip** any photo you want to keep too, `S` to **Stage**, `[` / `]` to step between groups, or `⌘E` / `⇧⌘E` to export a JSON or CSV dry-run report), then click **Stage to Album**.
+3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for **Loupe Compare**, `K` or `⌘K` to **Skip** any photo you want to keep too, `S` or `⌘↩` to **Stage**, `[` / `]` to step between groups, or `⌘E` / `⇧⌘E` to export a JSON or CSV dry-run report), then click **Stage to Album**.
 4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
@@ -46,18 +46,18 @@ To catch duplicates across lossy codecs (`RAW` $\to$ `HEIC` $\to$ `JPEG`), downs
 
 #### Preprocessing and $C_4$ Dihedral Grids
 
-Each file is decoded via `ImageIO` (`kCGImageSourceCreateThumbnailFromImageAlways`) or PhotoKit (`.highQualityFormat`) to a bounded `512 × 512` bitmap with EXIF orientation transforms applied (swapping width and height for EXIF orientations `5..8`). The image is resampled onto a `32 × 32` grayscale luminance matrix $G^{(0)} \in \mathbb{R}^{32 \times 32}$, and the three `90°` rotations $G^{(90)}, G^{(180)}, G^{(270)}$ are generated directly in memory by index permutation:
+Each file is decoded via `ImageIO` (`kCGImageSourceCreateThumbnailFromImageAlways`) or PhotoKit (`.highQualityFormat`, `.fast` resize) to a bounded `256 × 256` bitmap (`512 × 512` when computing `Apple Vision` prints) with EXIF orientation transforms applied (swapping width and height for EXIF orientations `5..8`). The image is resampled onto a `32 × 32` grayscale luminance matrix $G^{(0)} \in \mathbb{R}^{32 \times 32}$ in a cached calibrated grayscale space, and the three `90°` rotations $G^{(90)}, G^{(180)}, G^{(270)}$ are generated directly in memory by index permutation:
 
 $$G^{(90)}_{c, \, 31 - r} = G^{(0)}_{r, c}, \qquad G^{(180)}_{31 - r, \, 31 - c} = G^{(0)}_{r, c}, \qquad G^{(270)}_{31 - c, \, r} = G^{(0)}_{r, c}$$
 
 #### Four Selectable Encoders
 
 1. **`pHash` (`64`-bit 2D Type-II Discrete Cosine Transform)**:
-   Computes the separable 2D-DCT on $G \in \mathbb{R}^{32 \times 32}$ via two `Accelerate` `vDSP_mmul` matrix multiplications using a precomputed orthonormal cosine basis $B \in \mathbb{R}^{32 \times 32}$:
+   Computes the low-frequency `8 × 9` subblock of the separable 2D-DCT on $G \in \mathbb{R}^{32 \times 32}$ via two truncated `Accelerate` `vDSP_mmul` matrix multiplications (`(8 × 32) × (32 × 32) × (32 × 9)`, `6.2×` fewer FLOPs than a full `32 × 32` transform) using a precomputed orthonormal cosine basis $B$:
 
-   $$C = B \, G \, B^{\mathsf{T}}, \qquad B_{u, x} = \alpha_u \cos\!\left(\frac{\pi (2x + 1) u}{64}\right)$$
+   $$C = B_{0:8} \, G \, B_{0:9}^{\mathsf{T}}, \qquad B_{u, x} = \alpha_u \cos\!\left(\frac{\pi (2x + 1) u}{64}\right)$$
 
-   Lossy JPEG/HEIC compression discards high spatial frequencies (large $u, v$) while preserving low frequencies near the top-left `8 × 8` submatrix. Coefficient $C_{0,0}$ (the DC average luminance) is deliberately excluded and replaced by $C_{0,8}$, yielding `64` zero-mean AC coefficients $\{c_0, \dots, c_{63}\}$. Setting bit $k = 1$ iff $c_k > \mathrm{median}(c)$ makes the resulting `UInt64` invariant to any positive affine brightness shift $G' = aG + b$ ($a > 0$), because adding $b$ alters only $C_{0,0}$ and multiplying by $a$ scales all AC terms and their median equally.
+   Lossy JPEG/HEIC compression discards high spatial frequencies (large $u, v$) while preserving low frequencies near the top-left `8 × 8` submatrix. Coefficient $C_{0,0}$ (the DC average luminance) is deliberately excluded and replaced by $C_{0,8}$, yielding `64` zero-mean AC coefficients $\{c_0, \dots, c_{63}\}$. Setting bit $k = 1$ iff $c_k > \mathrm{median}(c)$ makes the resulting `UInt64` invariant to any positive affine brightness shift $G' = aG + b$ ($a > 0$), because adding $b$ alters only $C_{0,0}$ and multiplying by $a$ scales all AC terms and their median equally. For featureless solid-color frames (`max - min < 2.0`), all three spatial hashes (`pHash`, `dHash`, `wHash`) emit a deterministic hash of quantized mean luminance so solid black and solid white images never collapse onto `0x0`.
 
 2. **`dHash` (`64`-bit Spatial Luminance Gradient)**:
    Integrates $G$ onto a `9 × 8` grid of equal-area cells (`32/9 × 4` pixels each) using exact fractional pixel-overlap weights, then encodes horizontal derivatives across each row (`8` differences $\times$ `8` rows $= 64$ bits):
@@ -119,7 +119,7 @@ Every non-pivot item in a cluster is guaranteed to be within the threshold direc
 
 Decoding entire video streams in software is prohibitively expensive. Tier 3 exploits container metadata and `VideoToolbox` hardware decode:
 
-1. **Duration-sorted sliding window ($O(V \log V + K)$)**: Videos are sorted by duration $T$ ascending, and each outer item $A$ breaks its inner scan as soon as $T_B > \max(T_A + 1.5\text{ s}, \, T_A / 0.92)$, avoiding $O(V^2)$ pairwise checks on large video collections.
+1. **Duration-sorted sliding window and star-pivot medoids ($O(V \log V + K)$)**: Videos are packed into flat unboxed `UInt64` register structs sorted by duration $T$ ascending, and parallel sliding-window workers break inner scans as soon as $T_B > \max(T_A + 1.5\text{ s}, \, T_A / 0.92)$. Candidate edges pass through the same star-pivot medoid partitioner as images so a shorter borderline clip cannot steal a higher-resolution duplicate pair.
 2. **Normalized keyframe sampling**: `AVAssetImageGenerator` extracts orientation-corrected `512 px` frames at $t \in \{0.15T, \, 0.50T, \, 0.85T\}$ (deliberately avoiding $t = 0$, which is often a black fade-in frame) and computes all four dihedral `64`-bit `pHash` values per frame.
 3. **Whole-clip rotational alignment**: Similarity averages bit agreement across all `192` bits (`3 × 64`) while enforcing a **single consistent rotation** $r \in C_4$ across all three timestamps so frame 1 at `90°` cannot spuriously combine with frame 2 at `270°`.
 
@@ -134,8 +134,8 @@ $$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text
 
 ### 6. Systems Concurrency and SQLite WAL Persistence
 
-- **Bounded sliding-window task pool**: `PhotoLibraryScanner` launches at most $W = \min(8, \text{activeProcessorCount})$ concurrent child tasks in a structured `withThrowingTaskGroup`, enqueuing index $i + W$ only as task $i$ finishes. Peak decode memory scales as $O(W)$ rather than $O(N)$, and UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
-- **SQLite Write-Ahead Logging (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) with single-query bulk startup loading (`loadAll()`), pre-compiled `sqlite3_stmt` handles, and `250`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache lookups validate `(asset_id, mod_timestamp, byte_size)` and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
+- **Streaming catalog & bounded task pool**: `PhotoLibraryScanner` streams `PHFetchResult` in `1,000`-item `autoreleasepool` batches (resolving warm SQLite cache hits synchronously with zero retained `PHAsset` objects and zero spawned `Task` overhead) and launches at most $W = \min(8, \text{activeProcessorCount})$ concurrent decode workers for cache misses. Peak decode memory scales as $O(W)$ rather than $O(N)$, and UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
+- **SQLite WAL & compact binary signatures (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; sqlite3_busy_timeout(5000)`) with single-query bulk startup loading (`loadAll()`), compact little-endian `APD1` binary signature blobs (~`108 B` per photo with transparent legacy JSON fallback), pre-compiled `sqlite3_stmt` handles, and `250`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache updates clear stale `SHA-256` and `byte_size` columns whenever `mod_timestamp` changes and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
 
 ## Privacy and Security
 

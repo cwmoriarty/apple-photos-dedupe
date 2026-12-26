@@ -64,13 +64,15 @@ public actor PhotoLibraryScanner {
         minSimilarityPercent: Int,
         matchRotations: Bool,
         policy: KeepPolicy,
-        protectedAlbumAssetIDs: Set<String> = []
+        protectedAlbumAssetIDs: Set<String>? = nil,
+        isCancelled: (@Sendable () -> Bool)? = nil
     ) -> [DuplicateGroup] {
+        if isCancelled?() == true { return [] }
         let usableRecords = records.filter { !$0.signature.isSkippedICloud }
         guard usableRecords.count >= 2 else { return [] }
 
         let enrichedRecords: [ScannedItemRecord] = usableRecords.map { rec in
-            let shouldLock = protectedAlbumAssetIDs.contains(rec.asset.id) || rec.asset.inProtectedAlbum
+            let shouldLock = protectedAlbumAssetIDs.map { $0.contains(rec.asset.id) } ?? rec.asset.inProtectedAlbum
             guard shouldLock != rec.asset.inProtectedAlbum else { return rec }
             let updated = CandidateAsset(
                 id: rec.asset.id,
@@ -152,8 +154,10 @@ public actor PhotoLibraryScanner {
             items: imageItems,
             algorithm: algorithm,
             minSimilarityPercent: minSimilarityPercent,
-            matchRotations: matchRotations
+            matchRotations: matchRotations,
+            isCancelled: isCancelled
         )
+        if isCancelled?() == true { return [] }
         for cluster in imageClusters {
             let indices = cluster.memberIDs.compactMap { indexByID[$0] }
             guard let first = indices.first else { continue }
@@ -167,47 +171,27 @@ public actor PhotoLibraryScanner {
             }
         }
 
-        // 3. Tier 3: Duration-sorted sliding-window video keyframe star-pivot matching (O(V log V + K)).
-        let videoIndices = enrichedRecords.enumerated()
-            .compactMap { idx, rec -> Int? in
-                (rec.asset.mediaKind == .video && !rec.signature.isCorrupt) ? idx : nil
-            }
-            .sorted { enrichedRecords[$0].asset.duration < enrichedRecords[$1].asset.duration }
-
-        var videoAssigned = Set<Int>()
-        for i in 0..<videoIndices.count {
-            let idxA = videoIndices[i]
-            guard !videoAssigned.contains(idxA) else { continue }
-            let recA = enrichedRecords[idxA]
-            let durA = recA.asset.duration
-            let maxReachableDur = max(durA + 1.5, durA / 0.92)
-            var matchedPeers: [(Int, Int)] = []
-            for j in (i + 1)..<videoIndices.count {
-                let idxB = videoIndices[j]
-                let recB = enrichedRecords[idxB]
-                if recB.asset.duration > maxReachableDur {
-                    break
-                }
-                guard !videoAssigned.contains(idxB) else { continue }
-                let tol = max(1.5, max(durA, recB.asset.duration) * 0.08)
-                guard abs(durA - recB.asset.duration) <= tol else { continue }
-                let sim = PerceptualHasher.similarityPercent(
-                    recA.signature,
-                    recB.signature,
-                    algorithm: .pHash,
-                    matchRotations: matchRotations
-                )
-                if sim >= minSimilarityPercent {
-                    matchedPeers.append((idxB, sim))
-                }
-            }
-            if !matchedPeers.isEmpty {
-                videoAssigned.insert(idxA)
-                for (peerIdx, sim) in matchedPeers {
-                    videoAssigned.insert(peerIdx)
-                    let bothExact = (recA.exactSHA256 != nil && recA.exactSHA256 == enrichedRecords[peerIdx].exactSHA256)
-                    unite(idxA, peerIdx, tier: bothExact ? .exactSHA256 : .videoKeyframes, sim: bothExact ? 100 : sim)
-                }
+        // 3. Tier 3: Duration-sorted sliding-window video keyframe star-pivot medoid clustering.
+        let videoItems: [(id: String, duration: TimeInterval, sig: ImageSignature)] = enrichedRecords.compactMap { rec in
+            guard rec.asset.mediaKind == .video, !rec.signature.isCorrupt else { return nil }
+            return (rec.asset.id, rec.asset.duration, rec.signature)
+        }
+        let videoClusters = BKTreeClusterer.clusterVideos(
+            items: videoItems,
+            minSimilarityPercent: minSimilarityPercent,
+            matchRotations: matchRotations,
+            isCancelled: isCancelled
+        )
+        if isCancelled?() == true { return [] }
+        for cluster in videoClusters {
+            let indices = cluster.memberIDs.compactMap { indexByID[$0] }
+            guard let first = indices.first else { continue }
+            let shas = Set(indices.compactMap { enrichedRecords[$0].exactSHA256 })
+            let allExact = shas.count == 1 && indices.allSatisfy { enrichedRecords[$0].exactSHA256 != nil }
+            let tier: MatchTier = allExact ? .exactSHA256 : .videoKeyframes
+            let sim = allExact ? 100 : cluster.similarityPercent
+            for idx in indices.dropFirst() {
+                unite(first, idx, tier: tier, sim: sim)
             }
         }
 
@@ -355,7 +339,7 @@ public actor PhotoLibraryScanner {
         }
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [record.asset.id], options: nil)
         guard let phAsset = fetched.firstObject else { return [] }
-        let fetchedImg = await requestPhotoKitCGImage(phAsset, allowNetworkAccess: allowNetworkAccess)
+        let fetchedImg = await requestPhotoKitCGImage(phAsset, allowNetworkAccess: allowNetworkAccess, computeVision: true)
         guard let cg = fetchedImg.cgImage else { return [] }
         return PerceptualHasher.extractVisionPrints(for: cg)
     }
@@ -439,12 +423,26 @@ public actor PhotoLibraryScanner {
         let throttle = ProgressThrottle(onProgress)
         throttle.emit(phase: "Indexing \(total) files", completed: 0, total: total, force: true)
 
+        // Bulk-load cached entries before Tier 1 partial digests so warm folder scans reuse cached partial SHA-256 slices.
+        var allCached: [String: CachedAssetRecord] = [:]
+        if let cacheStore, let loaded = try? await cacheStore.loadAll() {
+            allCached = loaded
+        }
+
         // Tier 1 fast-path: compute 4 KB head/tail slice digests only where exact byte sizes collide.
         var partialByID: [String: String] = [:]
         var partialCounts: [String: Int] = [:]
         for meta in metas where (sizeCounts[meta.byteSize] ?? 0) >= 2 {
             try Task.checkCancellation()
-            if let p = try? ExactHasher.partialDigest(for: meta.url) {
+            if let hit = allCached[meta.id],
+               abs(hit.modificationTimestamp - meta.modDate.timeIntervalSince1970) < 0.001,
+               (meta.byteSize == 0 || hit.byteSize == 0 || hit.byteSize == meta.byteSize),
+               let cachedPartial = hit.partialSHA256, !cachedPartial.isEmpty
+            {
+                let key = cachedPartial.contains(":") ? cachedPartial : "\(meta.byteSize):\(cachedPartial)"
+                partialByID[meta.id] = key
+                partialCounts[key, default: 0] += 1
+            } else if let p = try? ExactHasher.partialDigest(for: meta.url) {
                 let key = "\(meta.byteSize):\(p)"
                 partialByID[meta.id] = key
                 partialCounts[key, default: 0] += 1
@@ -455,20 +453,69 @@ public actor PhotoLibraryScanner {
         let partialSnapshot = partialByID
         let partialCountsSnapshot = partialCounts
 
-        // Bulk-load cached entries in one SQLite scan (avoids N individual actor hops).
-        var cachedByIndex: [Int: CachedAssetRecord] = [:]
-        if let cacheStore, let allCached = try? await cacheStore.loadAll(), !allCached.isEmpty {
-            cachedByIndex.reserveCapacity(min(total, allCached.count))
-            for (idx, meta) in metas.enumerated() {
-                if let hit = allCached[meta.id],
-                   abs(hit.modificationTimestamp - meta.modDate.timeIntervalSince1970) < 0.001,
-                   (meta.byteSize == 0 || hit.byteSize == 0 || hit.byteSize == meta.byteSize)
-                {
-                    cachedByIndex[idx] = hit
-                }
+        struct LocalMiss: Sendable {
+            let index: Int
+            let meta: FileMeta
+            let cached: CachedAssetRecord?
+            let partialKey: String?
+            let needsFullSHA: Bool
+        }
+
+        var orderedRecords = [ScannedItemRecord?](repeating: nil, count: total)
+        var misses: [LocalMiss] = []
+        var cacheHits = 0
+        var completed = 0
+
+        for (idx, meta) in metas.enumerated() {
+            try Task.checkCancellation()
+            let validCached: CachedAssetRecord?
+            if let hit = allCached[meta.id],
+               abs(hit.modificationTimestamp - meta.modDate.timeIntervalSince1970) < 0.001,
+               (meta.byteSize == 0 || hit.byteSize == 0 || hit.byteSize == meta.byteSize)
+            {
+                validCached = hit
+            } else {
+                validCached = nil
+            }
+
+            let partialKey = partialSnapshot[meta.id]
+            let needsFullSHA = (partialKey.flatMap { partialCountsSnapshot[$0] } ?? 0) >= 2
+
+            // Resolve complete warm cache hits synchronously without spawning a Swift Task.
+            if let cached = validCached,
+               let cachedSig = cached.signature,
+               (!needVision || !cachedSig.visionPrints.isEmpty || meta.isVideo),
+               (!needsFullSHA || cached.fullSHA256 != nil),
+               cached.pixelWidth > 0, cached.pixelHeight > 0,
+               (!meta.isVideo || cached.duration > 0)
+            {
+                let filename = meta.url.lastPathComponent
+                let candidate = CandidateAsset(
+                    id: meta.id,
+                    filename: filename,
+                    pixelWidth: cached.pixelWidth,
+                    pixelHeight: cached.pixelHeight,
+                    byteSize: meta.byteSize,
+                    duration: cached.duration,
+                    creationDate: meta.creationDate,
+                    modificationDate: meta.modDate,
+                    formatFidelity: MediaFormatFidelity.infer(filename: filename),
+                    mediaKind: meta.isVideo ? .video : .photo,
+                    isCorrupt: cachedSig.isCorrupt,
+                    localFileURL: meta.url
+                )
+                orderedRecords[idx] = ScannedItemRecord(asset: candidate, exactSHA256: cached.fullSHA256, signature: cachedSig)
+                cacheHits += 1
+                completed += 1
+            } else {
+                misses.append(LocalMiss(index: idx, meta: meta, cached: validCached, partialKey: partialKey, needsFullSHA: needsFullSHA))
             }
         }
-        let cachedSnapshot = cachedByIndex
+        allCached.removeAll(keepingCapacity: false)
+
+        if cacheHits > 0 {
+            throttle.emit(phase: "Loaded \(cacheHits) cached items", completed: completed, total: total, force: true)
+        }
 
         struct WorkerOutput: Sendable {
             let index: Int
@@ -477,124 +524,127 @@ public actor PhotoLibraryScanner {
             let wasCacheHit: Bool
         }
 
-        let metasSnapshot = metas
-        var orderedRecords = [ScannedItemRecord?](repeating: nil, count: total)
         var pendingUpserts: [CacheUpsertEntry] = []
-        var cacheHits = 0
-        var completed = 0
         let limit = Self.workerLimit
 
-        try await withThrowingTaskGroup(of: WorkerOutput.self) { group in
-            func enqueueLocal(_ idx: Int, _ meta: FileMeta, _ cached: CachedAssetRecord?) {
-                let partialKey = partialSnapshot[meta.id]
-                let needsFullSHA = (partialKey.flatMap { partialCountsSnapshot[$0] } ?? 0) >= 2
-                group.addTask {
-                    try Task.checkCancellation()
-                    let modTS = meta.modDate.timeIntervalSince1970
-                    var fullSHA = cached?.fullSHA256
-                    let didComputeNewSHA: Bool
-                    if needsFullSHA && fullSHA == nil {
-                        fullSHA = try? ExactHasher.fullSHA256(for: meta.url)
-                        didComputeNewSHA = (fullSHA != nil)
-                    } else {
-                        didComputeNewSHA = false
-                    }
+        if !misses.isEmpty {
+            let missesSnapshot = misses
+            let missCount = missesSnapshot.count
+            try await withThrowingTaskGroup(of: WorkerOutput.self) { group in
+                func enqueueLocal(_ miss: LocalMiss) {
+                    let meta = miss.meta
+                    let cached = miss.cached
+                    let partialKey = miss.partialKey
+                    let needsFullSHA = miss.needsFullSHA
+                    let idx = miss.index
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let modTS = meta.modDate.timeIntervalSince1970
+                        var fullSHA = cached?.fullSHA256
+                        let didComputeNewSHA: Bool
+                        if needsFullSHA && fullSHA == nil {
+                            fullSHA = try? ExactHasher.fullSHA256(for: meta.url)
+                            didComputeNewSHA = (fullSHA != nil)
+                        } else {
+                            didComputeNewSHA = false
+                        }
 
-                    let sig: ImageSignature
-                    var width = cached?.pixelWidth ?? 0
-                    var height = cached?.pixelHeight ?? 0
-                    var duration: TimeInterval = cached?.duration ?? 0
-                    var wasHit = false
-                    var needsUpsert = didComputeNewSHA
+                        let sig: ImageSignature
+                        var width = cached?.pixelWidth ?? 0
+                        var height = cached?.pixelHeight ?? 0
+                        var duration: TimeInterval = cached?.duration ?? 0
+                        var wasHit = false
+                        var needsUpsert = didComputeNewSHA
 
-                    if let cachedSig = cached?.signature,
-                       (!needVision || !cachedSig.visionPrints.isEmpty || meta.isVideo)
-                    {
-                        sig = cachedSig
-                        wasHit = true
-                        if !meta.isVideo && (width == 0 || height == 0) {
-                            let dims = PerceptualHasher.readImageDimensions(at: meta.url)
-                            width = dims.width
-                            height = dims.height
-                            needsUpsert = true
-                        } else if meta.isVideo && (width == 0 || height == 0 || duration == 0) {
+                        if let cachedSig = cached?.signature,
+                           (!needVision || !cachedSig.visionPrints.isEmpty || meta.isVideo)
+                        {
+                            sig = cachedSig
+                            wasHit = true
+                            if !meta.isVideo && (width == 0 || height == 0) {
+                                let dims = PerceptualHasher.readImageDimensions(at: meta.url)
+                                width = dims.width
+                                height = dims.height
+                                needsUpsert = true
+                            } else if meta.isVideo && (width == 0 || height == 0 || duration == 0) {
+                                let v = await VideoKeyframeHasher.analyzeVideo(at: meta.url)
+                                duration = v.duration
+                                width = v.width
+                                height = v.height
+                                needsUpsert = true
+                            }
+                        } else if meta.isVideo {
                             let v = await VideoKeyframeHasher.analyzeVideo(at: meta.url)
+                            sig = v.signature
                             duration = v.duration
                             width = v.width
                             height = v.height
                             needsUpsert = true
+                        } else {
+                            let info = PerceptualHasher.analyzeImageFile(at: meta.url, computeVisionPrint: needVision)
+                            sig = info.signature
+                            width = info.pixelWidth
+                            height = info.pixelHeight
+                            needsUpsert = true
                         }
-                    } else if meta.isVideo {
-                        let v = await VideoKeyframeHasher.analyzeVideo(at: meta.url)
-                        sig = v.signature
-                        duration = v.duration
-                        width = v.width
-                        height = v.height
-                        needsUpsert = true
-                    } else {
-                        let info = PerceptualHasher.analyzeImageFile(at: meta.url, computeVisionPrint: needVision)
-                        sig = info.signature
-                        width = info.pixelWidth
-                        height = info.pixelHeight
-                        needsUpsert = true
-                    }
 
-                    let filename = meta.url.lastPathComponent
-                    let candidate = CandidateAsset(
-                        id: meta.id,
-                        filename: filename,
-                        pixelWidth: width,
-                        pixelHeight: height,
-                        byteSize: meta.byteSize,
-                        duration: duration,
-                        creationDate: meta.creationDate,
-                        modificationDate: meta.modDate,
-                        formatFidelity: MediaFormatFidelity.infer(filename: filename),
-                        mediaKind: meta.isVideo ? .video : .photo,
-                        isCorrupt: sig.isCorrupt,
-                        localFileURL: meta.url
-                    )
-                    let rec = ScannedItemRecord(asset: candidate, exactSHA256: fullSHA, signature: sig)
-                    let upsertEntry: CacheUpsertEntry? = needsUpsert ? CacheUpsertEntry(
-                        assetID: meta.id,
-                        modificationTimestamp: modTS,
-                        byteSize: meta.byteSize,
-                        pixelWidth: width,
-                        pixelHeight: height,
-                        duration: duration,
-                        filename: filename,
-                        partialSHA256: partialKey,
-                        fullSHA256: fullSHA,
-                        signature: sig
-                    ) : nil
+                        let filename = meta.url.lastPathComponent
+                        let candidate = CandidateAsset(
+                            id: meta.id,
+                            filename: filename,
+                            pixelWidth: width,
+                            pixelHeight: height,
+                            byteSize: meta.byteSize,
+                            duration: duration,
+                            creationDate: meta.creationDate,
+                            modificationDate: meta.modDate,
+                            formatFidelity: MediaFormatFidelity.infer(filename: filename),
+                            mediaKind: meta.isVideo ? .video : .photo,
+                            isCorrupt: sig.isCorrupt,
+                            localFileURL: meta.url
+                        )
+                        let rec = ScannedItemRecord(asset: candidate, exactSHA256: fullSHA, signature: sig)
+                        let upsertEntry: CacheUpsertEntry? = needsUpsert ? CacheUpsertEntry(
+                            assetID: meta.id,
+                            modificationTimestamp: modTS,
+                            byteSize: meta.byteSize,
+                            pixelWidth: width,
+                            pixelHeight: height,
+                            duration: duration,
+                            filename: filename,
+                            partialSHA256: partialKey,
+                            fullSHA256: fullSHA,
+                            signature: sig
+                        ) : nil
 
-                    return WorkerOutput(index: idx, record: rec, upsert: upsertEntry, wasCacheHit: wasHit)
-                }
-            }
-
-            var nextIndex = 0
-            while nextIndex < min(limit, total) {
-                enqueueLocal(nextIndex, metasSnapshot[nextIndex], cachedSnapshot[nextIndex])
-                nextIndex += 1
-            }
-
-            while let out = try await group.next() {
-                try Task.checkCancellation()
-                orderedRecords[out.index] = out.record
-                if out.wasCacheHit { cacheHits += 1 }
-                if let u = out.upsert {
-                    pendingUpserts.append(u)
-                    if pendingUpserts.count >= 250 {
-                        try? await cacheStore?.upsertBatch(pendingUpserts)
-                        pendingUpserts.removeAll(keepingCapacity: true)
+                        return WorkerOutput(index: idx, record: rec, upsert: upsertEntry, wasCacheHit: wasHit)
                     }
                 }
-                completed += 1
-                throttle.emit(phase: "Scanning \(out.record.asset.filename)", completed: completed, total: total)
 
-                if nextIndex < total {
-                    enqueueLocal(nextIndex, metasSnapshot[nextIndex], cachedSnapshot[nextIndex])
-                    nextIndex += 1
+                var nextMiss = 0
+                while nextMiss < min(limit, missCount) {
+                    enqueueLocal(missesSnapshot[nextMiss])
+                    nextMiss += 1
+                }
+
+                while let out = try await group.next() {
+                    try Task.checkCancellation()
+                    orderedRecords[out.index] = out.record
+                    if out.wasCacheHit { cacheHits += 1 }
+                    if let u = out.upsert {
+                        pendingUpserts.append(u)
+                        if pendingUpserts.count >= 250 {
+                            try? await cacheStore?.upsertBatch(pendingUpserts)
+                            pendingUpserts.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    completed += 1
+                    throttle.emit(phase: "Scanning \(out.record.asset.filename)", completed: completed, total: total)
+
+                    if nextMiss < missCount {
+                        enqueueLocal(missesSnapshot[nextMiss])
+                        nextMiss += 1
+                    }
                 }
             }
         }
@@ -635,36 +685,108 @@ public actor PhotoLibraryScanner {
         let fetchOpts = PHFetchOptions()
         fetchOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         let fetchResult = PHAsset.fetchAssets(with: fetchOpts)
+        let rawCount = fetchResult.count
+        let needVision = (algorithm == .visionFeaturePrint)
         let throttle = ProgressThrottle(onProgress)
-        throttle.emit(phase: "Fetching Apple Photos catalog", completed: 0, total: fetchResult.count, force: true)
 
-        var phAssets: [SendablePHAsset] = []
-        phAssets.reserveCapacity(fetchResult.count)
-        fetchResult.enumerateObjects { asset, _, _ in
-            if asset.mediaType == .image || asset.mediaType == .video {
-                phAssets.append(SendablePHAsset(asset: asset))
-            }
+        // Bulk-load SQLite cache records in a single SQLite scan before streaming PHFetchResult.
+        throttle.emit(phase: "Loading local hash cache…", completed: 0, total: rawCount, force: true)
+        var allCached: [String: CachedAssetRecord] = [:]
+        if let cacheStore, let loaded = try? await cacheStore.loadAll() {
+            allCached = loaded
         }
 
-        let total = phAssets.count
-        let needVision = (algorithm == .visionFeaturePrint)
+        struct PhotoMiss: Sendable {
+            let recordIndex: Int
+            let fetchIndex: Int
+            let cached: CachedAssetRecord?
+            let isLocked: Bool
+        }
 
-        // Bulk-load SQLite cache records in a single SQLite scan (zero per-item actor hops or PhotoKit XPC calls).
-        throttle.emit(phase: "Loading local hash cache…", completed: 0, total: total, force: true)
-        var cachedByIndex: [Int: CachedAssetRecord] = [:]
-        if let cacheStore, let allCached = try? await cacheStore.loadAll(), !allCached.isEmpty {
-            cachedByIndex.reserveCapacity(min(total, allCached.count))
-            for (idx, wrapped) in phAssets.enumerated() {
-                let a = wrapped.asset
-                let modDate = a.modificationDate ?? a.creationDate ?? Date(timeIntervalSince1970: 0)
-                if let hit = allCached[a.localIdentifier],
-                   abs(hit.modificationTimestamp - modDate.timeIntervalSince1970) < 0.001
-                {
-                    cachedByIndex[idx] = hit
+        // Stream PHFetchResult in autoreleasepool batches so 500k+ PHAsset Obj-C objects are never
+        // materialized simultaneously, and resolve complete warm cache hits synchronously with zero Tasks.
+        var orderedRecords: [ScannedItemRecord?] = []
+        orderedRecords.reserveCapacity(rawCount)
+        var misses: [PhotoMiss] = []
+        var cacheHits = 0
+        var skippedICloudCount = 0
+
+        let batchSize = 1_000
+        var fetchCursor = 0
+        while fetchCursor < rawCount {
+            try Task.checkCancellation()
+            let batchEnd = min(rawCount, fetchCursor + batchSize)
+            autoreleasepool {
+                var idx = fetchCursor
+                while idx < batchEnd {
+                    let asset = fetchResult.object(at: idx)
+                    if asset.mediaType == .image || asset.mediaType == .video {
+                        let recordIdx = orderedRecords.count
+                        let id = asset.localIdentifier
+                        let modDate = asset.modificationDate ?? asset.creationDate ?? Date(timeIntervalSince1970: 0)
+                        let modTS = modDate.timeIntervalSince1970
+                        let isLocked = lockedAssetIDs.contains(id)
+
+                        let validCached: CachedAssetRecord?
+                        if let hit = allCached[id], abs(hit.modificationTimestamp - modTS) < 0.001 {
+                            validCached = hit
+                        } else {
+                            validCached = nil
+                        }
+
+                        if let cached = validCached,
+                           let cachedSig = cached.signature,
+                           let cachedFilename = cached.filename,
+                           !cachedFilename.isEmpty,
+                           (!needVision || !cachedSig.visionPrints.isEmpty || asset.mediaType == .video)
+                        {
+                            let isLive = asset.mediaSubtypes.contains(.photoLive)
+                            let mediaKind: AssetMediaKind
+                            if asset.mediaType == .video {
+                                mediaKind = .video
+                            } else if isLive {
+                                mediaKind = .livePhoto
+                            } else {
+                                mediaKind = .photo
+                            }
+                            let candidate = CandidateAsset(
+                                id: id,
+                                filename: cachedFilename,
+                                pixelWidth: asset.pixelWidth,
+                                pixelHeight: asset.pixelHeight,
+                                byteSize: cached.byteSize,
+                                duration: asset.duration,
+                                creationDate: asset.creationDate,
+                                modificationDate: modDate,
+                                formatFidelity: MediaFormatFidelity.infer(filename: cachedFilename, utiIdentifier: cached.uti),
+                                mediaKind: mediaKind,
+                                isFavorite: asset.isFavorite,
+                                inProtectedAlbum: isLocked,
+                                hasLocation: asset.location != nil,
+                                isCorrupt: cachedSig.isCorrupt
+                            )
+                            orderedRecords.append(ScannedItemRecord(asset: candidate, exactSHA256: cached.fullSHA256, signature: cachedSig))
+                            cacheHits += 1
+                            if cachedSig.isSkippedICloud { skippedICloudCount += 1 }
+                        } else {
+                            orderedRecords.append(nil)
+                            misses.append(PhotoMiss(recordIndex: recordIdx, fetchIndex: idx, cached: validCached, isLocked: isLocked))
+                        }
+                    }
+                    idx += 1
                 }
             }
+            fetchCursor = batchEnd
+            throttle.emit(phase: "Checking cache (\(cacheHits) hits)…", completed: fetchCursor, total: rawCount)
         }
-        let cachedSnapshot = cachedByIndex
+        // Release full cache dictionary immediately before worker decode tasks begin.
+        allCached.removeAll(keepingCapacity: false)
+
+        let total = orderedRecords.count
+        var completed = cacheHits
+        if cacheHits > 0 {
+            throttle.emit(phase: "Loaded \(cacheHits) cached items", completed: completed, total: total, force: true)
+        }
 
         struct PhotosWorkerOutput: Sendable {
             let index: Int
@@ -673,39 +795,36 @@ public actor PhotoLibraryScanner {
             let wasCacheHit: Bool
         }
 
-        let phAssetsSnapshot = phAssets
-        var orderedRecords = [ScannedItemRecord?](repeating: nil, count: total)
         var pendingUpserts: [CacheUpsertEntry] = []
-        var cacheHits = 0
-        var skippedICloudCount = 0
-        var completed = 0
         let limit = Self.workerLimit
 
-        try await withThrowingTaskGroup(of: PhotosWorkerOutput.self) { group in
-            func enqueuePhoto(_ idx: Int, _ wrapped: SendablePHAsset, _ cached: CachedAssetRecord?, _ isLocked: Bool) {
-                group.addTask {
-                    try Task.checkCancellation()
-                    let asset = wrapped.asset
-                    let id = asset.localIdentifier
-                    let modDate = asset.modificationDate ?? asset.creationDate ?? Date(timeIntervalSince1970: 0)
-                    let modTS = modDate.timeIntervalSince1970
+        if !misses.isEmpty {
+            let missesSnapshot = misses
+            let missCount = missesSnapshot.count
+            try await withThrowingTaskGroup(of: PhotosWorkerOutput.self) { group in
+                func enqueuePhoto(_ miss: PhotoMiss) {
+                    let wrapped = autoreleasepool {
+                        SendablePHAsset(asset: fetchResult.object(at: miss.fetchIndex))
+                    }
+                    let idx = miss.recordIndex
+                    let cached = miss.cached
+                    let isLocked = miss.isLocked
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let asset = wrapped.asset
+                        let id = asset.localIdentifier
+                        let modDate = asset.modificationDate ?? asset.creationDate ?? Date(timeIntervalSince1970: 0)
+                        let modTS = modDate.timeIntervalSince1970
 
-                    var filename = cached?.filename ?? ""
-                    var uti = cached?.uti
-                    let byteSize = cached?.byteSize ?? 0
-                    let fullSHA = cached?.fullSHA256
-                    var isLive = asset.mediaSubtypes.contains(.photoLive)
-                    let sig: ImageSignature
-                    var wasHit = false
-                    var needsUpsert = false
+                        var filename = cached?.filename ?? ""
+                        var uti = cached?.uti
+                        let byteSize = cached?.byteSize ?? 0
+                        let fullSHA = cached?.fullSHA256
+                        var isLive = asset.mediaSubtypes.contains(.photoLive)
+                        let sig: ImageSignature
+                        var wasHit = false
+                        var needsUpsert = false
 
-                    if let cachedSig = cached?.signature,
-                       !filename.isEmpty,
-                       (!needVision || !cachedSig.visionPrints.isEmpty || asset.mediaType == .video)
-                    {
-                        sig = cachedSig
-                        wasHit = true
-                    } else {
                         // Fetch public PHAssetResource metadata only on cache miss (zero undocumented KVC).
                         let resources = PHAssetResource.assetResources(for: asset)
                         let primary = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first
@@ -728,79 +847,77 @@ public actor PhotoLibraryScanner {
                             sig = await Self.hashPhotosImage(asset, allowNetworkAccess: allowICloudDownloads, computeVision: needVision)
                             needsUpsert = !sig.isCorrupt && !sig.isSkippedICloud
                         }
-                    }
 
-                    let mediaKind: AssetMediaKind
-                    if asset.mediaType == .video {
-                        mediaKind = .video
-                    } else if isLive {
-                        mediaKind = .livePhoto
-                    } else {
-                        mediaKind = .photo
-                    }
+                        let mediaKind: AssetMediaKind
+                        if asset.mediaType == .video {
+                            mediaKind = .video
+                        } else if isLive {
+                            mediaKind = .livePhoto
+                        } else {
+                            mediaKind = .photo
+                        }
 
-                    let candidate = CandidateAsset(
-                        id: id,
-                        filename: filename,
-                        pixelWidth: asset.pixelWidth,
-                        pixelHeight: asset.pixelHeight,
-                        byteSize: byteSize,
-                        duration: asset.duration,
-                        creationDate: asset.creationDate,
-                        modificationDate: modDate,
-                        formatFidelity: MediaFormatFidelity.infer(filename: filename, utiIdentifier: uti),
-                        mediaKind: mediaKind,
-                        isFavorite: asset.isFavorite,
-                        inProtectedAlbum: isLocked,
-                        hasLocation: asset.location != nil,
-                        isCorrupt: sig.isCorrupt
-                    )
+                        let candidate = CandidateAsset(
+                            id: id,
+                            filename: filename,
+                            pixelWidth: asset.pixelWidth,
+                            pixelHeight: asset.pixelHeight,
+                            byteSize: byteSize,
+                            duration: asset.duration,
+                            creationDate: asset.creationDate,
+                            modificationDate: modDate,
+                            formatFidelity: MediaFormatFidelity.infer(filename: filename, utiIdentifier: uti),
+                            mediaKind: mediaKind,
+                            isFavorite: asset.isFavorite,
+                            inProtectedAlbum: isLocked,
+                            hasLocation: asset.location != nil,
+                            isCorrupt: sig.isCorrupt
+                        )
 
-                    let rec = ScannedItemRecord(asset: candidate, exactSHA256: fullSHA, signature: sig)
-                    let upsertEntry: CacheUpsertEntry? = needsUpsert ? CacheUpsertEntry(
-                        assetID: id,
-                        modificationTimestamp: modTS,
-                        byteSize: byteSize,
-                        pixelWidth: asset.pixelWidth,
-                        pixelHeight: asset.pixelHeight,
-                        duration: asset.duration,
-                        filename: filename,
-                        uti: uti,
-                        partialSHA256: nil,
-                        fullSHA256: fullSHA,
-                        signature: sig
-                    ) : nil
+                        let rec = ScannedItemRecord(asset: candidate, exactSHA256: fullSHA, signature: sig)
+                        let upsertEntry: CacheUpsertEntry? = needsUpsert ? CacheUpsertEntry(
+                            assetID: id,
+                            modificationTimestamp: modTS,
+                            byteSize: byteSize,
+                            pixelWidth: asset.pixelWidth,
+                            pixelHeight: asset.pixelHeight,
+                            duration: asset.duration,
+                            filename: filename,
+                            uti: uti,
+                            partialSHA256: nil,
+                            fullSHA256: fullSHA,
+                            signature: sig
+                        ) : nil
 
-                    return PhotosWorkerOutput(index: idx, record: rec, upsert: upsertEntry, wasCacheHit: wasHit)
-                }
-            }
-
-            var nextIndex = 0
-            while nextIndex < min(limit, total) {
-                let w = phAssetsSnapshot[nextIndex]
-                enqueuePhoto(nextIndex, w, cachedSnapshot[nextIndex], lockedAssetIDs.contains(w.asset.localIdentifier))
-                nextIndex += 1
-            }
-
-            while let out = try await group.next() {
-                try Task.checkCancellation()
-                orderedRecords[out.index] = out.record
-                if out.wasCacheHit { cacheHits += 1 }
-                if out.record.signature.isSkippedICloud { skippedICloudCount += 1 }
-                if let u = out.upsert {
-                    pendingUpserts.append(u)
-                    if pendingUpserts.count >= 250 {
-                        try? await cacheStore?.upsertBatch(pendingUpserts)
-                        pendingUpserts.removeAll(keepingCapacity: true)
+                        return PhotosWorkerOutput(index: idx, record: rec, upsert: upsertEntry, wasCacheHit: wasHit)
                     }
                 }
-                completed += 1
-                throttle.emit(phase: "Scanning \(out.record.asset.filename)", completed: completed, total: total)
 
-                if nextIndex < total {
-                    let w = phAssetsSnapshot[nextIndex]
-                    enqueuePhoto(nextIndex, w, cachedSnapshot[nextIndex], lockedAssetIDs.contains(w.asset.localIdentifier))
-                    nextIndex += 1
+                var nextMiss = 0
+                while nextMiss < min(limit, missCount) {
+                    enqueuePhoto(missesSnapshot[nextMiss])
+                    nextMiss += 1
+                }
+
+                while let out = try await group.next() {
+                    try Task.checkCancellation()
+                    orderedRecords[out.index] = out.record
+                    if out.wasCacheHit { cacheHits += 1 }
+                    if out.record.signature.isSkippedICloud { skippedICloudCount += 1 }
+                    if let u = out.upsert {
+                        pendingUpserts.append(u)
+                        if pendingUpserts.count >= 250 {
+                            try? await cacheStore?.upsertBatch(pendingUpserts)
+                            pendingUpserts.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    completed += 1
+                    throttle.emit(phase: "Scanning \(out.record.asset.filename)", completed: completed, total: total)
+
+                    if nextMiss < missCount {
+                        enqueuePhoto(missesSnapshot[nextMiss])
+                        nextMiss += 1
+                    }
                 }
             }
         }
@@ -855,6 +972,7 @@ public actor PhotoLibraryScanner {
         var upserts: [CacheUpsertEntry] = []
 
         for rec in missing {
+            if Task.isCancelled { break }
             guard let wrapped = assetsByID[rec.asset.id] else { continue }
             // Avoid stalling interactive group inspection on multi-hundred-MB videos unless already local/small.
             let res = await Self.streamPrimaryResourceDigestAndSize(
@@ -903,7 +1021,8 @@ public actor PhotoLibraryScanner {
         isCancelled: Bool,
         hasError: Bool,
         isInCloud: Bool,
-        allowNetworkAccess: Bool
+        allowNetworkAccess: Bool,
+        minPreviewDimension: Int = 128
     ) -> PhotoKitCallbackDisposition {
         if isCancelled {
             return .skipICloud
@@ -917,7 +1036,7 @@ public actor PhotoLibraryScanner {
         }
         let isTerminalDegraded = (isInCloud && !allowNetworkAccess) || hasError || !hasImage
         if isTerminalDegraded {
-            if hasImage && max(imageWidth, imageHeight) >= 256 {
+            if hasImage && max(imageWidth, imageHeight) >= minPreviewDimension {
                 return .useImage
             }
             let cloudBlocked = isInCloud || !allowNetworkAccess
@@ -1037,10 +1156,15 @@ public actor PhotoLibraryScanner {
 
     private final class ImageRequestGate: @unchecked Sendable {
         private let lock = NSLock()
+        private let minPreviewDimension: Int
         private var continuation: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>?
         private var requestID: PHImageRequestID = PHInvalidImageRequestID
         private var fallbackImage: CGImage?
         private var cancelled = false
+
+        init(minPreviewDimension: Int = 128) {
+            self.minPreviewDimension = minPreviewDimension
+        }
 
         func attach(_ cont: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>) {
             lock.lock()
@@ -1103,7 +1227,7 @@ public actor PhotoLibraryScanner {
                 PHImageManager.default().cancelImageRequest(reqID)
             }
             if let cont {
-                if useFallbackIfLargeEnough, let fb, max(fb.width, fb.height) >= 256 {
+                if useFallbackIfLargeEnough, let fb, max(fb.width, fb.height) >= minPreviewDimension {
                     cont.resume(returning: (fb, false))
                 } else {
                     cont.resume(returning: (nil, true))
@@ -1114,15 +1238,18 @@ public actor PhotoLibraryScanner {
 
     private static func requestPhotoKitCGImage(
         _ asset: PHAsset,
-        allowNetworkAccess: Bool
+        allowNetworkAccess: Bool,
+        computeVision: Bool = false
     ) async -> (cgImage: CGImage?, isInCloudSkipped: Bool) {
         let opts = PHImageRequestOptions()
         opts.deliveryMode = .highQualityFormat
-        opts.resizeMode = .exact
+        opts.resizeMode = .fast
         opts.isNetworkAccessAllowed = allowNetworkAccess
         opts.isSynchronous = false
 
-        let gate = ImageRequestGate()
+        let targetDim: CGFloat = computeVision ? 512 : 256
+        let minPreviewDim = computeVision ? 192 : 128
+        let gate = ImageRequestGate(minPreviewDimension: minPreviewDim)
         let timeoutSeconds: Int = allowNetworkAccess ? 60 : 15
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(timeoutSeconds))
@@ -1135,7 +1262,7 @@ public actor PhotoLibraryScanner {
                 gate.attach(continuation)
                 let reqID = PHImageManager.default().requestImage(
                     for: asset,
-                    targetSize: CGSize(width: 512, height: 512),
+                    targetSize: CGSize(width: targetDim, height: targetDim),
                     contentMode: .aspectFit,
                     options: opts
                 ) { nsImage, info in
@@ -1153,7 +1280,8 @@ public actor PhotoLibraryScanner {
                         isCancelled: isCancelled,
                         hasError: hasError,
                         isInCloud: inCloud,
-                        allowNetworkAccess: allowNetworkAccess
+                        allowNetworkAccess: allowNetworkAccess,
+                        minPreviewDimension: minPreviewDim
                     )
 
                     switch disposition {
@@ -1183,7 +1311,7 @@ public actor PhotoLibraryScanner {
         allowNetworkAccess: Bool,
         computeVision: Bool
     ) async -> ImageSignature {
-        let fetched = await requestPhotoKitCGImage(asset, allowNetworkAccess: allowNetworkAccess)
+        let fetched = await requestPhotoKitCGImage(asset, allowNetworkAccess: allowNetworkAccess, computeVision: computeVision)
         guard let cgImage = fetched.cgImage else {
             return fetched.isInCloudSkipped ? .skippedICloud : .corrupt
         }

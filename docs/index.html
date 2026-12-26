@@ -1111,7 +1111,7 @@
         <a href="#pipeline">How it scans</a>
         <a href="#keep-rules">Keep rules</a>
         <a href="#faq">FAQ</a>
-        <a class="nav-download" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.4.dmg">Download</a>
+        <a class="nav-download" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.5.dmg">Download</a>
       </nav>
     </header>
 
@@ -1123,7 +1123,7 @@
             Scans RAW, HEIC, Live Photos, and videos locally on your Mac. Picks one keeper per group using clear rules and stages the rest into a Review Duplicates album so nothing is deleted behind your back.
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.4.dmg">
+            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.5.dmg">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                 <polyline points="7 10 12 15 17 10"/>
@@ -1135,7 +1135,7 @@
               <span>View on GitHub</span>
             </a>
           </div>
-          <p class="hero-meta tabular">v1.0.4 &middot; macOS 15+ &middot; Universal (Apple Silicon &amp; Intel) &middot; Signed &amp; Apple-notarized DMG</p>
+          <p class="hero-meta tabular">v1.0.5 &middot; macOS 15+ &middot; Universal (Apple Silicon &amp; Intel) &middot; Signed &amp; Apple-notarized DMG</p>
         </div>
 
         <!-- Interactive preview of the actual duplicate grouping & KeepPolicy engine -->
@@ -1366,7 +1366,7 @@
           <article class="tier-card">
             <span class="tier-step tabular">Tier 2 &middot; Perceptual images &amp; Vision</span>
             <h3>Catches recompressed exports without burst chaining</h3>
-            <p>Normalizes EXIF orientation on <span class="tabular">512 &times; 512</span> thumbnails, separates uncached iCloud items from corrupt files, and indexes signatures in parallel Pigeonhole Multi-Index Hashing (MIH) tables with star-pivot burst protection so moving the similarity slider re-clusters hundreds of thousands of cached hashes off the main thread in under a second.</p>
+            <p>Normalizes EXIF orientation on <span class="tabular">256 &times; 256</span> thumbnails (<span class="tabular">512 &times; 512</span> for Apple Vision), separates uncached iCloud items from corrupt files, and indexes signatures in parallel Pigeonhole Multi-Index Hashing (MIH) tables with star-pivot burst protection so moving the similarity slider re-clusters hundreds of thousands of cached hashes off the main thread in under a second.</p>
             <ul class="tier-list">
               <li><code>pHash</code> (<span class="tabular">64</span>-bit 2D-DCT over pure AC frequencies via Accelerate <code>vDSP</code>) for HEIC-to-JPEG recompression and downscales.</li>
               <li><code>dHash</code> luminance gradients and <code>wHash</code> multiresolution 2D Haar wavelets.</li>
@@ -1435,8 +1435,8 @@
               <li>Open the app and grant Apple Photos access when macOS prompts.</li>
               <li>Run a scan, inspect keepers side by side, and click <strong>Stage to Review Duplicates</strong>.</li>
             </ol>
-            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.4.dmg">
-              <span>Download apple-photos-dedupe 1.0.4</span>
+            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.5.dmg">
+              <span>Download apple-photos-dedupe 1.0.5</span>
             </a>
             <pre class="code-block" role="region" aria-label="Install with Homebrew" tabindex="0"><code>brew install --cask cwmoriarty/tap/apple-photos-dedupe</code></pre>
           </aside>

@@ -176,7 +176,6 @@ public struct ImageSignature: Hashable, Sendable, Codable {
         try c.encode(dHashes, forKey: .dHashes)
         try c.encode(wHashes, forKey: .wHashes)
         try c.encode(visionPrints, forKey: .visionPrints)
-        try c.encodeIfPresent(visionPrints.first, forKey: .visionPrint)
         try c.encode(videoFrameHashes, forKey: .videoFrameHashes)
         try c.encode(videoRotationalFrameHashes, forKey: .videoRotationalFrameHashes)
         try c.encode(isCorrupt, forKey: .isCorrupt)
@@ -333,12 +332,14 @@ public struct DuplicateGroup: Identifiable, Hashable, Sendable {
     public func stageableAssets(
         overrideKeeperID: String? = nil,
         excludedAssetIDs: Set<String> = [],
+        stagedAssetIDs: Set<String> = [],
         protectFavorites: Bool = true
     ) -> [CandidateAsset] {
         let activeKeeper = overrideKeeperID ?? keeperID
         return assets.filter { asset in
             guard asset.id != activeKeeper else { return false }
-            if excludedAssetIDs.contains(asset.id) { return false }
+            if !excludedAssetIDs.isEmpty && excludedAssetIDs.contains(asset.id) { return false }
+            if !stagedAssetIDs.isEmpty && stagedAssetIDs.contains(asset.id) { return false }
             if asset.inProtectedAlbum { return false }
             if protectFavorites && asset.isFavorite { return false }
             return true
@@ -348,14 +349,20 @@ public struct DuplicateGroup: Identifiable, Hashable, Sendable {
     public func reclaimableBytes(
         overrideKeeperID: String? = nil,
         excludedAssetIDs: Set<String> = [],
+        stagedAssetIDs: Set<String> = [],
         protectFavorites: Bool = true
     ) -> Int64 {
-        stageableAssets(
-            overrideKeeperID: overrideKeeperID,
-            excludedAssetIDs: excludedAssetIDs,
-            protectFavorites: protectFavorites
-        )
-        .reduce(0) { $0 + max(0, $1.byteSize) }
+        let activeKeeper = overrideKeeperID ?? keeperID
+        var sum: Int64 = 0
+        for asset in assets {
+            guard asset.id != activeKeeper else { continue }
+            if !excludedAssetIDs.isEmpty && excludedAssetIDs.contains(asset.id) { continue }
+            if !stagedAssetIDs.isEmpty && stagedAssetIDs.contains(asset.id) { continue }
+            if asset.inProtectedAlbum { continue }
+            if protectFavorites && asset.isFavorite { continue }
+            sum += max(0, asset.byteSize)
+        }
+        return sum
     }
 }
 
@@ -441,8 +448,11 @@ public struct KeepPolicy: Sendable, Codable, Equatable {
             if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
             if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
 
-            // 5. Metadata completeness (GPS) and capture timestamp.
+            // 5. Metadata completeness (GPS, EXIF creationDate presence) and capture timestamp (strict total order).
             if lhs.hasLocation != rhs.hasLocation { return lhs.hasLocation }
+            let lhsHasDate = (lhs.creationDate != nil)
+            let rhsHasDate = (rhs.creationDate != nil)
+            if lhsHasDate != rhsHasDate { return lhsHasDate }
             if let lDate = lhs.creationDate, let rDate = rhs.creationDate, lDate != rDate {
                 return timePreference == .oldest ? (lDate < rDate) : (lDate > rDate)
             }
