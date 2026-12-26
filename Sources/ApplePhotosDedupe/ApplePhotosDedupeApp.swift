@@ -29,6 +29,49 @@ enum EcosystemPalette {
             return NSColor(srgbRed: 0x2d / 255.0, green: 0x6a / 255.0, blue: 0x4f / 255.0, alpha: 0.11)
         }
     })
+
+    /// Vintage darkroom light-table archival surfaces (#f6f3eb ivory / #161513 darkroom charcoal).
+    static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0x16 / 255.0, green: 0x15 / 255.0, blue: 0x13 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0xf6 / 255.0, green: 0xf3 / 255.0, blue: 0xeb / 255.0, alpha: 1.0)
+    })
+
+    static let cardSurface = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0x1f / 255.0, green: 0x1d / 255.0, blue: 0x1a / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0xfc / 255.0, green: 0xfa / 255.0, blue: 0xf5 / 255.0, alpha: 1.0)
+    })
+
+    static let filmWell = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0x10 / 255.0, green: 0x0f / 255.0, blue: 0x0e / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0xea / 255.0, green: 0xe4 / 255.0, blue: 0xd6 / 255.0, alpha: 1.0)
+    })
+
+    static let hairline = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0xf2 / 255.0, green: 0xee / 255.0, blue: 0xe6 / 255.0, alpha: 0.13)
+            : NSColor(srgbRed: 0x1e / 255.0, green: 0x1c / 255.0, blue: 0x18 / 255.0, alpha: 0.14)
+    })
+
+    static let ochre = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0xea / 255.0, green: 0xb3 / 255.0, blue: 0x08 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 0x92 / 255.0, green: 0x40 / 255.0, blue: 0x0e / 255.0, alpha: 1.0)
+    })
+
+    static let ochreSoft = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0xea / 255.0, green: 0xb3 / 255.0, blue: 0x08 / 255.0, alpha: 0.15)
+            : NSColor(srgbRed: 0x92 / 255.0, green: 0x40 / 255.0, blue: 0x0e / 255.0, alpha: 0.11)
+    })
 }
 
 @main
@@ -55,17 +98,23 @@ struct ApplePhotosDedupeApp: App {
         }
         .commands {
             CommandGroup(after: .saveItem) {
+                Button("Export HTML Contact Sheet…") {
+                    viewModel.exportReport(format: .html)
+                }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isExporting || viewModel.isModalPanelOpen)
+
                 Button("Export JSON Report…") {
                     viewModel.exportReport(format: .json)
                 }
                 .keyboardShortcut("e", modifiers: [.command])
-                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isModalPanelOpen)
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isExporting || viewModel.isModalPanelOpen)
 
                 Button("Export CSV Report…") {
                     viewModel.exportReport(format: .csv)
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isModalPanelOpen)
+                .disabled(viewModel.groups.isEmpty || viewModel.isScanning || viewModel.isExporting || viewModel.isModalPanelOpen)
             }
 
             CommandMenu("Triage") {
@@ -145,17 +194,24 @@ struct MainWorkspaceView: View {
 
                 if !viewModel.groups.isEmpty {
                     Menu {
-                        Button("Export CSV (.csv)…") {
+                        Button("HTML Contact Sheet (.html)…") {
+                            viewModel.exportReport(format: .html)
+                        }
+                        Divider()
+                        Button("CSV Report (.csv)…") {
                             viewModel.exportReport(format: .csv)
                         }
-                        Button("Export JSON (.json)…") {
+                        Button("JSON Report (.json)…") {
                             viewModel.exportReport(format: .json)
                         }
                     } label: {
-                        Label("Export Report", systemImage: "square.and.arrow.up")
+                        Label(
+                            viewModel.isExporting ? "Exporting…" : "Export",
+                            systemImage: "square.and.arrow.up"
+                        )
                     }
-                    .help("Export a dry-run CSV or JSON report of duplicate groups")
-                    .disabled(viewModel.isScanning)
+                    .help("Export an archival HTML contact sheet, CSV, or JSON report")
+                    .disabled(viewModel.isScanning || viewModel.isExporting)
                 }
 
                 if viewModel.totalStageableCount > 0 {
@@ -263,7 +319,7 @@ struct SidebarControlsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Source")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(.subheadline, design: .serif).weight(.medium))
                     Picker("Source", selection: $viewModel.sourceMode) {
                         ForEach(ScanSourceMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
@@ -293,8 +349,8 @@ struct SidebarControlsView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Detection")
-                        .font(.subheadline.weight(.medium))
+                    Text("Engine")
+                        .font(.system(.subheadline, design: .serif).weight(.medium))
 
                     Picker("Algorithm", selection: $viewModel.algorithm) {
                         ForEach(PerceptualAlgorithm.allCases, id: \.self) { algo in
@@ -304,7 +360,7 @@ struct SidebarControlsView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("Similarity threshold")
+                            Text("Similarity")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -315,28 +371,28 @@ struct SidebarControlsView: View {
                         Slider(value: $viewModel.similarity, in: 85...100, step: 1)
                     }
 
-                    Toggle("Match 90°/180°/270° rotations", isOn: $viewModel.matchRotations)
+                    Toggle("Match 90°/180°/270°", isOn: $viewModel.matchRotations)
                         .font(.callout)
                 }
 
                 Divider()
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Keep Rules and Safety")
-                        .font(.subheadline.weight(.medium))
+                    Text("Rules")
+                        .font(.system(.subheadline, design: .serif).weight(.medium))
 
-                    Toggle("Never stage Favorites", isOn: $viewModel.protectFavorites)
+                    Toggle("Protect Favorites", isOn: $viewModel.protectFavorites)
                         .font(.callout)
 
                     if viewModel.sourceMode == .photosLibrary {
                         VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Allow iCloud downloads", isOn: $viewModel.allowICloudDownloads)
+                            Toggle("iCloud downloads", isOn: $viewModel.allowICloudDownloads)
                                 .font(.callout)
                                 .help("Off by default so Optimize Mac Storage items stay in iCloud unless needed.")
                             if viewModel.needsICloudRescanHint {
-                                Text("Run Scan Photos again to apply this iCloud setting.")
+                                Text("Run Scan Photos again to apply.")
                                     .font(.caption2)
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(EcosystemPalette.ochre)
                             }
                         }
                     }
@@ -381,6 +437,7 @@ struct SidebarControlsView: View {
             }
             .padding(16)
         }
+        .background(EcosystemPalette.canvas)
     }
 }
 
@@ -389,29 +446,35 @@ struct SummaryStatsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SummaryMetricRow(label: "Scanned items", value: "\(viewModel.scannedAssetCount)")
+            Text("Summary")
+                .font(.system(.caption, design: .serif).weight(.medium))
+                .foregroundStyle(.secondary)
+            SummaryMetricRow(label: "Scanned", value: "\(viewModel.scannedAssetCount.formatted())")
+            if let speed = viewModel.scanThroughputText {
+                SummaryMetricRow(label: "Throughput", value: speed)
+            }
             if viewModel.cacheHitCount > 0 {
-                SummaryMetricRow(label: "SQLite cache hits", value: "\(viewModel.cacheHitCount)")
+                SummaryMetricRow(label: "Cache hits", value: "\(viewModel.cacheHitCount.formatted())")
             }
             if viewModel.skippedICloudCount > 0 {
-                SummaryMetricRow(label: "iCloud-only skipped", value: "\(viewModel.skippedICloudCount)")
+                SummaryMetricRow(label: "iCloud skipped", value: "\(viewModel.skippedICloudCount.formatted())")
             }
-            SummaryMetricRow(label: "Duplicate groups", value: "\(viewModel.groups.count)")
-            SummaryMetricRow(label: "Candidates to stage", value: "\(viewModel.totalStageableCount)")
+            SummaryMetricRow(label: "Sheets", value: "\(viewModel.groups.count.formatted())")
+            SummaryMetricRow(label: "To stage", value: "\(viewModel.totalStageableCount.formatted())")
             SummaryMetricRow(
-                label: "Reclaimable space",
+                label: "Reclaimable",
                 value: ByteCountFormatter.string(fromByteCount: viewModel.totalReclaimableBytes, countStyle: .file),
                 highlight: true
             )
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(EcosystemPalette.cardSurface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(EcosystemPalette.hairline, lineWidth: 1)
         )
     }
 }
@@ -442,41 +505,78 @@ struct GroupListColumnView: View {
     var body: some View {
         VStack(spacing: 0) {
             if !viewModel.groups.isEmpty {
-                HStack(spacing: 8) {
-                    Text("Sort")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("Sort", selection: $viewModel.sortOrder) {
-                        ForEach(GroupSortOrder.allCases) { order in
-                            Text(order.rawValue).tag(order)
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Sort")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Sort", selection: $viewModel.sortOrder) {
+                            ForEach(GroupSortOrder.allCases) { order in
+                                Text(order.rawValue).tag(order)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(GroupFilterMode.allCases) { mode in
+                                let cnt = viewModel.count(for: mode)
+                                if mode == .all || cnt > 0 {
+                                    let active = viewModel.filterMode == mode
+                                    Button {
+                                        viewModel.filterMode = mode
+                                    } label: {
+                                        Text("\(mode.rawValue) \(cnt)")
+                                            .font(.system(size: 11, design: .monospaced).weight(active ? .semibold : .regular))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(active ? EcosystemPalette.accent : EcosystemPalette.cardSurface)
+                                            .foregroundStyle(active ? EcosystemPalette.onAccent : .secondary)
+                                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .strokeBorder(active ? EcosystemPalette.accent : EcosystemPalette.hairline, lineWidth: 1)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                .background(EcosystemPalette.canvas)
                 Divider()
             }
 
+            let rows = viewModel.visibleGroups
             if viewModel.groups.isEmpty {
                 ContentUnavailableView(
-                    viewModel.hasCompletedScan ? "No Duplicates Found" : "No Groups Yet",
+                    viewModel.hasCompletedScan ? "No Duplicates Found" : "Contact Sheet",
                     systemImage: viewModel.hasCompletedScan ? "checkmark.circle" : "photo.on.rectangle.angled",
                     description: Text(
                         viewModel.hasCompletedScan
-                            ? "Try lowering the similarity slider to inspect looser matches."
-                            : "Start a scan to group exact and visually similar photos and videos."
+                            ? "Lower the similarity slider to inspect looser matches."
+                            : "Run a scan to build contact sheets."
                     )
                 )
+            } else if rows.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Sheets",
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    description: Text("Switch filter back to All to see all \(viewModel.groups.count) sheets.")
+                )
             } else {
-                List(viewModel.groups, selection: $viewModel.selectedGroupID) { group in
+                List(rows, selection: $viewModel.selectedGroupID) { group in
                     GroupListRowView(viewModel: viewModel, group: group)
                         .tag(group.id)
                 }
             }
         }
-        .navigationTitle("Duplicate Groups")
+        .navigationTitle("Contact Sheets")
     }
 }
 
@@ -498,12 +598,19 @@ struct GroupListRowView: View {
             if let keeper {
                 AssetThumbnailView(viewModel: viewModel, asset: keeper, pixelSize: 120)
                     .frame(width: 48, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(EcosystemPalette.hairline, lineWidth: 1)
+                    )
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(keeper?.filename ?? "Duplicate Group")
+                    Text(String(format: "#%03d", viewModel.sheetNumber(for: group)))
+                        .font(.system(size: 10, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(keeper?.filename ?? "Duplicate Sheet")
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
                     if fullyStaged {
@@ -513,10 +620,10 @@ struct GroupListRowView: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    Text(group.matchTier == .exactSHA256 ? "Exact" : "\(group.similarityPercent)%")
-                        .font(.caption2.monospacedDigit().weight(.medium))
+                    Text(group.matchTier == .exactSHA256 ? "EXACT" : "\(group.similarityPercent)%")
+                        .font(.system(size: 11, design: .monospaced).weight(.medium))
                         .foregroundStyle(EcosystemPalette.accent)
-                    Text("· \(group.assets.count) items")
+                    Text("· \(group.assets.count) frames")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -528,7 +635,7 @@ struct GroupListRowView: View {
                                 countStyle: .file
                             )
                     )
-                    .font(.caption2.monospacedDigit())
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                 }
             }
@@ -639,6 +746,7 @@ struct DetailColumnContainerView: View {
                 EmptyScanLandingView(viewModel: viewModel)
             }
         }
+        .background(EcosystemPalette.canvas)
     }
 }
 
@@ -648,15 +756,15 @@ struct EmptyScanLandingView: View {
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: viewModel.hasCompletedScan ? "checkmark.circle" : "photo.stack")
-                .font(.system(size: 42, weight: .regular))
+                .font(.system(size: 40, weight: .regular))
                 .foregroundStyle(EcosystemPalette.accent)
 
             Text(
                 viewModel.hasCompletedScan
                     ? "Scan complete — no duplicates found"
-                    : (viewModel.sourceMode == .photosLibrary ? "Ready to scan Apple Photos" : "Ready to scan a local folder")
+                    : (viewModel.sourceMode == .photosLibrary ? "Archival Duplicate Light-Table" : "Local Folder Contact Sheet")
             )
-            .font(.title2.weight(.medium))
+            .font(.system(.title2, design: .serif).weight(.medium))
 
             Text(landingDescription)
                 .font(.body)
@@ -681,6 +789,7 @@ struct EmptyScanLandingView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(32)
+        .background(EcosystemPalette.canvas)
     }
 
     private var landingDescription: String {
@@ -708,18 +817,23 @@ struct GroupContactSheetView: View {
         viewModel.stageableAssets(for: group).count
     }
 
+    private var activeKeeperAsset: CandidateAsset? {
+        let kID = activeKeeperID
+        return group.assets.first(where: { $0.id == kID }) ?? group.assets.first
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(group.matchTier.rawValue) · \(group.similarityPercent)% similarity")
-                            .font(.headline.weight(.medium))
-                        Text("\(group.assets.count) items in group · 1 keeper locked, \(stageableCount) eligible to stage")
+                        Text("Sheet #\(String(format: "%03d", viewModel.sheetNumber(for: group))) · \(group.matchTier.rawValue) · \(group.similarityPercent)%")
+                            .font(.system(.title3, design: .serif).weight(.medium))
+                        Text("\(group.assets.count) frames · 1 keeper locked, \(stageableCount) eligible to stage")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Shortcuts: Space / ⌘Y Loupe · S / ⌘↩ Stage · K / ⌘K Skip · [ / ] Prev/Next · ⌘E Export")
-                            .font(.caption2)
+                        Text("Keys: Space / ⌘Y Loupe · S / ⌘↩ Stage · K / ⌘K Skip · [ / ] Sheet · ⌥⌘E HTML")
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.tertiary)
                     }
                     Spacer()
@@ -728,7 +842,7 @@ struct GroupContactSheetView: View {
                         Button {
                             viewModel.loupeCandidate = firstCandidate
                         } label: {
-                            Label("Loupe Compare", systemImage: "plus.magnifyingglass")
+                            Label("Optical Loupe", systemImage: "plus.magnifyingglass")
                         }
                     }
 
@@ -757,11 +871,13 @@ struct GroupContactSheetView: View {
                     columns: [GridItem(.adaptive(minimum: 280, maximum: 420), spacing: 16)],
                     spacing: 16
                 ) {
-                    ForEach(group.assets) { asset in
+                    ForEach(Array(group.assets.enumerated()), id: \.element.id) { index, asset in
                         AssetContactCardView(
                             viewModel: viewModel,
                             group: group,
                             asset: asset,
+                            keeperAsset: activeKeeperAsset,
+                            frameNumber: index + 1,
                             isKeeper: asset.id == activeKeeperID,
                             onCompare: { viewModel.loupeCandidate = asset }
                         )
@@ -770,6 +886,7 @@ struct GroupContactSheetView: View {
             }
             .padding(20)
         }
+        .background(EcosystemPalette.canvas)
         .confirmationDialog(
             "Move \(stageableCount) duplicate \(stageableCount == 1 ? "file" : "files") in this group to Trash?",
             isPresented: $viewModel.confirmTrashSelectedGroup,
@@ -787,6 +904,8 @@ struct AssetContactCardView: View {
     let viewModel: ScanViewModel
     let group: DuplicateGroup
     let asset: CandidateAsset
+    let keeperAsset: CandidateAsset?
+    let frameNumber: Int
     let isKeeper: Bool
     let onCompare: () -> Void
 
@@ -804,20 +923,28 @@ struct AssetContactCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(String(format: "FRAME %02d", frameNumber))
+                    .font(.system(size: 10, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                statusBadge
+            }
+
             AssetThumbnailView(viewModel: viewModel, asset: asset, pixelSize: 560)
                 .aspectRatio(4.0 / 3.0, contentMode: .fill)
                 .frame(maxWidth: .infinity)
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(EcosystemPalette.hairline, lineWidth: 1)
+                )
 
-            HStack(spacing: 8) {
-                Text(asset.filename)
-                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                statusBadge
-            }
+            Text(asset.filename)
+                .font(.system(.caption, design: .monospaced).weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
 
             HStack(spacing: 6) {
                 Text("\(asset.pixelWidth)×\(asset.pixelHeight) (\(asset.megapixelsText))")
@@ -828,7 +955,7 @@ struct AssetContactCardView: View {
                     Text(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))
                 }
                 if asset.isFavorite {
-                    Text("· Favorite")
+                    Text("· Fav")
                 }
                 if asset.hasLocation {
                     Text("· GPS")
@@ -838,18 +965,25 @@ struct AssetContactCardView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
 
+            if !isKeeper, let keeper = keeperAsset, !asset.isCorrupt {
+                Text(viewModel.decisionReason(keeper: keeper, over: asset))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
             if asset.isCorrupt {
-                Label("Corrupt or unreadable media — cannot be keeper", systemImage: "exclamationmark.octagon")
+                Label("Corrupt media — cannot be keeper", systemImage: "exclamationmark.octagon")
                     .font(.caption2)
                     .foregroundStyle(.red)
             } else if !isKeeper {
                 HStack(spacing: 8) {
-                    Button("Set as Keeper") {
+                    Button("Set Keeper") {
                         viewModel.setKeeper(asset, in: group)
                     }
                     .controlSize(.small)
 
-                    Button("Compare") {
+                    Button("Loupe") {
                         onCompare()
                     }
                     .controlSize(.small)
@@ -875,7 +1009,7 @@ struct AssetContactCardView: View {
                 }
             } else {
                 HStack {
-                    Text("Locked as group keeper — stays untouched.")
+                    Text("Locked keeper — stays untouched.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     if asset.localFileURL != nil {
@@ -894,13 +1028,13 @@ struct AssetContactCardView: View {
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(EcosystemPalette.cardSurface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isKeeper ? EcosystemPalette.accent : Color.primary.opacity(0.10),
+                    isKeeper ? EcosystemPalette.accent : EcosystemPalette.hairline,
                     lineWidth: isKeeper ? 2 : 1
                 )
         )
@@ -977,13 +1111,13 @@ struct AssetContactCardView: View {
                 .foregroundStyle(.secondary)
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         } else {
-            Text(viewModel.sourceMode == .photosLibrary ? "Stage → Review" : "Candidate")
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 8)
+            Text(viewModel.sourceMode == .photosLibrary ? "STAGE" : "TRASH")
+                .font(.system(size: 10, design: .monospaced).weight(.semibold))
+                .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(Color.orange.opacity(0.16))
-                .foregroundStyle(.orange)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .background(EcosystemPalette.ochreSoft)
+                .foregroundStyle(EcosystemPalette.ochre)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         }
     }
 }
@@ -1026,7 +1160,16 @@ struct AssetThumbnailView: View {
     }
 }
 
-// MARK: - Side-by-Side Synchronized Loupe Comparison Sheet
+// MARK: - 4-Mode Precision Optical Loupe (Side-by-Side, Split Wipe, Blink Comparator, Diff Map)
+
+enum LoupeInspectMode: String, CaseIterable, Identifiable {
+    case sideBySide = "Side-by-Side"
+    case splitWipe = "Split Wipe"
+    case blink = "Blink"
+    case diffMap = "Diff Map"
+
+    var id: String { rawValue }
+}
 
 struct LoupeComparisonSheet: View {
     let viewModel: ScanViewModel
@@ -1036,6 +1179,11 @@ struct LoupeComparisonSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var activeCandidateID: String
+    @State private var inspectMode: LoupeInspectMode = .sideBySide
+    @State private var splitPosition: CGFloat = 0.5
+    @State private var blinkShowingCandidate = false
+    @State private var diffImage: NSImage?
+    @State private var isLoadingDiff = false
     @State private var zoom: CGFloat = 1.0
     @State private var pinchStartZoom: CGFloat?
     @State private var panOffset: CGSize = .zero
@@ -1077,13 +1225,21 @@ struct LoupeComparisonSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Text("Side-by-Side Loupe")
-                    .font(.headline.weight(.medium))
+            HStack(spacing: 12) {
+                Text("Optical Loupe")
+                    .font(.system(.headline, design: .serif).weight(.medium))
+
+                Picker("Mode", selection: $inspectMode) {
+                    ForEach(LoupeInspectMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 310)
 
                 if candidates.count > 1 {
-                    Divider()
-                        .frame(height: 18)
+                    Divider().frame(height: 18)
                     HStack(spacing: 6) {
                         Button {
                             let prev = (activeCandidateIndex - 1 + candidates.count) % candidates.count
@@ -1095,8 +1251,8 @@ struct LoupeComparisonSheet: View {
                         .keyboardShortcut(.leftArrow, modifiers: [])
                         .accessibilityLabel("Previous candidate")
 
-                        Text("Candidate \(activeCandidateIndex + 1) of \(candidates.count)")
-                            .font(.caption.monospacedDigit())
+                        Text("\(activeCandidateIndex + 1)/\(candidates.count)")
+                            .font(.system(.caption, design: .monospaced).monospacedDigit())
                             .foregroundStyle(.secondary)
 
                         Button {
@@ -1111,10 +1267,9 @@ struct LoupeComparisonSheet: View {
                     }
                 }
 
-                Divider()
-                    .frame(height: 18)
+                Divider().frame(height: 18)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text("Zoom")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1129,12 +1284,12 @@ struct LoupeComparisonSheet: View {
                                 }
                             }
                         ),
-                        in: 1.0...4.0,
+                        in: 1.0...6.0,
                         step: 0.25
                     )
-                    .frame(width: 130)
+                    .frame(width: 100)
                     Text(String(format: "%.2f×", zoom))
-                        .font(.caption.monospacedDigit())
+                        .font(.system(.caption, design: .monospaced).monospacedDigit())
                         .frame(width: 40, alignment: .trailing)
                     if zoom > 1.01 || panOffset != .zero {
                         Button("Reset") {
@@ -1153,13 +1308,13 @@ struct LoupeComparisonSheet: View {
                         || activeCandidate.inProtectedAlbum
                         || (viewModel.protectFavorites && activeCandidate.isFavorite)
                     if !isProtectedOrStaged {
-                        Button(viewModel.isExcluded(activeCandidate) ? "Include Candidate" : "Skip Candidate") {
+                        Button(viewModel.isExcluded(activeCandidate) ? "Include" : "Skip") {
                             viewModel.toggleExclusion(for: activeCandidate)
                         }
                         .keyboardShortcut("k", modifiers: [])
                     }
 
-                    Button("Make \(activeCandidate.filename) Keeper") {
+                    Button("Make Keeper") {
                         viewModel.setKeeper(activeCandidate, in: group)
                         dismiss()
                     }
@@ -1172,45 +1327,170 @@ struct LoupeComparisonSheet: View {
                 .keyboardShortcut(.cancelAction)
                 .buttonStyle(.borderedProminent)
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(EcosystemPalette.canvas)
 
             Divider()
 
-            HStack(spacing: 1) {
-                LoupePaneView(
-                    viewModel: viewModel,
-                    asset: keeper,
-                    roleLabel: "Keeper",
-                    isKeeper: true,
-                    zoom: zoom,
-                    panOffset: panOffset,
-                    onDrag: handleDrag,
-                    onDragEnd: handleDragEnd,
-                    onMagnify: handleMagnify,
-                    onMagnifyEnd: handleMagnifyEnd
-                )
-
-                Divider()
-
-                LoupePaneView(
-                    viewModel: viewModel,
-                    asset: activeCandidate,
-                    roleLabel: "Candidate",
-                    isKeeper: false,
-                    zoom: zoom,
-                    panOffset: panOffset,
-                    onDrag: handleDrag,
-                    onDragEnd: handleDragEnd,
-                    onMagnify: handleMagnify,
-                    onMagnifyEnd: handleMagnifyEnd
-                )
+            Group {
+                switch inspectMode {
+                case .sideBySide:
+                    HStack(spacing: 1) {
+                        LoupePaneView(
+                            viewModel: viewModel,
+                            asset: keeper,
+                            roleLabel: "KEEPER",
+                            isKeeper: true,
+                            zoom: zoom,
+                            panOffset: panOffset,
+                            onDrag: handleDrag,
+                            onDragEnd: handleDragEnd,
+                            onMagnify: handleMagnify,
+                            onMagnifyEnd: handleMagnifyEnd
+                        )
+                        Divider()
+                        LoupePaneView(
+                            viewModel: viewModel,
+                            asset: activeCandidate,
+                            roleLabel: "CANDIDATE",
+                            isKeeper: false,
+                            zoom: zoom,
+                            panOffset: panOffset,
+                            onDrag: handleDrag,
+                            onDragEnd: handleDragEnd,
+                            onMagnify: handleMagnify,
+                            onMagnifyEnd: handleMagnifyEnd
+                        )
+                    }
+                case .splitWipe:
+                    SplitWipeStageView(
+                        viewModel: viewModel,
+                        keeper: keeper,
+                        candidate: activeCandidate,
+                        splitPosition: $splitPosition,
+                        zoom: zoom,
+                        panOffset: panOffset,
+                        onMagnify: handleMagnify,
+                        onMagnifyEnd: handleMagnifyEnd
+                    )
+                case .blink:
+                    VStack(spacing: 0) {
+                        LoupePaneView(
+                            viewModel: viewModel,
+                            asset: blinkShowingCandidate ? activeCandidate : keeper,
+                            roleLabel: blinkShowingCandidate ? "CANDIDATE (BLINK · PRESS B)" : "KEEPER (BLINK · PRESS B)",
+                            isKeeper: !blinkShowingCandidate,
+                            zoom: zoom,
+                            panOffset: panOffset,
+                            onDrag: handleDrag,
+                            onDragEnd: handleDragEnd,
+                            onMagnify: handleMagnify,
+                            onMagnifyEnd: handleMagnifyEnd
+                        )
+                    }
+                case .diffMap:
+                    ZStack {
+                        Color(nsColor: NSColor(srgbRed: 0x16 / 255.0, green: 0x15 / 255.0, blue: 0x13 / 255.0, alpha: 1.0))
+                        if let diffImage {
+                            Image(nsImage: diffImage)
+                                .resizable()
+                                .scaledToFit()
+                                .padding(12)
+                                .scaleEffect(zoom)
+                                .offset(panOffset)
+                        } else if isLoadingDiff {
+                            ProgressView("Computing 4× pixel difference map…")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Unable to render pixel difference for this media pair.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .gesture(
+                        DragGesture()
+                            .onChanged { val in handleDrag(val.translation) }
+                            .onEnded { _ in handleDragEnd() }
+                    )
+                    .simultaneousGesture(
+                        MagnifyGesture()
+                            .onChanged { val in handleMagnify(val.magnification) }
+                            .onEnded { _ in handleMagnifyEnd() }
+                    )
+                }
             }
-            .frame(minWidth: 920, minHeight: 540)
+            .frame(minWidth: 980, minHeight: 540)
+
+            Divider()
+
+            // Bottom Optical Decision Ledger
+            HStack(spacing: 16) {
+                HStack(spacing: 6) {
+                    Text("DECISION:")
+                        .font(.system(size: 11, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(EcosystemPalette.accent)
+                    Text(viewModel.decisionReason(keeper: keeper, over: activeCandidate))
+                        .font(.system(size: 11, design: .monospaced))
+                }
+                Spacer()
+                if inspectMode == .blink {
+                    Button(blinkShowingCandidate ? "Show Keeper (B)" : "Show Candidate (B)") {
+                        blinkShowingCandidate.toggle()
+                    }
+                    .controlSize(.small)
+                } else if inspectMode == .splitWipe {
+                    HStack(spacing: 6) {
+                        Text("Wipe")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Slider(value: $splitPosition, in: 0.05...0.95)
+                            .frame(width: 120)
+                    }
+                } else if inspectMode == .diffMap {
+                    Text("Dark = identical · Gold = compression shift · Crimson/Ivory = visible edit")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Text("1–4 Modes · B Blink · K Skip · M Keeper · Space/Esc Close")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(EcosystemPalette.canvas)
         }
         .tint(EcosystemPalette.accent)
-        .onKeyPress(.space) {
-            dismiss()
-            return .handled
+        .task(id: "\(inspectMode.rawValue):\(keeper.id):\(activeCandidate.id)") {
+            guard inspectMode == .diffMap else { return }
+            isLoadingDiff = true
+            diffImage = await viewModel.differenceImage(keeper: keeper, candidate: activeCandidate)
+            isLoadingDiff = false
+        }
+        .onKeyPress { press in
+            guard press.modifiers.isEmpty else { return .ignored }
+            if press.key == .space {
+                dismiss()
+                return .handled
+            }
+            switch press.characters.lowercased() {
+            case "1": inspectMode = .sideBySide; return .handled
+            case "2": inspectMode = .splitWipe; return .handled
+            case "3": inspectMode = .blink; return .handled
+            case "4", "d": inspectMode = .diffMap; return .handled
+            case "b":
+                if inspectMode != .blink {
+                    inspectMode = .blink
+                    blinkShowingCandidate = true
+                } else {
+                    blinkShowingCandidate.toggle()
+                }
+                return .handled
+            default:
+                return .ignored
+            }
         }
     }
 
@@ -1231,7 +1511,7 @@ struct LoupeComparisonSheet: View {
         if pinchStartZoom == nil {
             pinchStartZoom = zoom
         }
-        let clamped = min(4.0, max(1.0, base * magnification))
+        let clamped = min(6.0, max(1.0, base * magnification))
         zoom = clamped
         if clamped <= 1.01 {
             panOffset = .zero
@@ -1241,6 +1521,92 @@ struct LoupeComparisonSheet: View {
 
     private func handleMagnifyEnd() {
         pinchStartZoom = nil
+    }
+}
+
+struct SplitWipeStageView: View {
+    let viewModel: ScanViewModel
+    let keeper: CandidateAsset
+    let candidate: CandidateAsset
+    @Binding var splitPosition: CGFloat
+    let zoom: CGFloat
+    let panOffset: CGSize
+    let onMagnify: (CGFloat) -> Void
+    let onMagnifyEnd: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(1, geo.size.width)
+            let splitX = width * splitPosition
+
+            ZStack {
+                Color(nsColor: NSColor(srgbRed: 0x10 / 255.0, green: 0x0f / 255.0, blue: 0x0e / 255.0, alpha: 1.0))
+
+                // Right side (full frame underneath): Candidate
+                AssetThumbnailView(viewModel: viewModel, asset: candidate, pixelSize: 1600, contentMode: .fit)
+                    .padding(12)
+                    .scaleEffect(zoom)
+                    .offset(panOffset)
+
+                // Left side (masked to splitX): Keeper
+                AssetThumbnailView(viewModel: viewModel, asset: keeper, pixelSize: 1600, contentMode: .fit)
+                    .padding(12)
+                    .scaleEffect(zoom)
+                    .offset(panOffset)
+                    .mask(alignment: .leading) {
+                        Rectangle().frame(width: splitX)
+                    }
+
+                // Vertical optical curtain hairline & brass/green thumb
+                Rectangle()
+                    .fill(EcosystemPalette.accent)
+                    .frame(width: 2)
+                    .position(x: splitX, y: geo.size.height / 2)
+
+                Circle()
+                    .fill(EcosystemPalette.accent)
+                    .frame(width: 24, height: 24)
+                    .overlay(
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(EcosystemPalette.onAccent)
+                    )
+                    .position(x: splitX, y: geo.size.height / 2)
+
+                // Engraved corner labels
+                HStack {
+                    Text("KEEPER · \(keeper.filename)")
+                        .font(.system(size: 11, design: .monospaced).weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.68))
+                        .foregroundStyle(EcosystemPalette.accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    Spacer()
+                    Text("CANDIDATE · \(candidate.filename)")
+                        .font(.system(size: 11, design: .monospaced).weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.68))
+                        .foregroundStyle(EcosystemPalette.ochre)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .padding(12)
+                .frame(maxHeight: .infinity, alignment: .top)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { val in
+                        splitPosition = min(0.95, max(0.05, val.location.x / width))
+                    }
+            )
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { val in onMagnify(val.magnification) }
+                    .onEnded { _ in onMagnifyEnd() }
+            )
+        }
     }
 }
 

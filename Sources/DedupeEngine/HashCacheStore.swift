@@ -352,8 +352,7 @@ public actor HashCacheStore {
         let partial = columnText(stmt, index: 7)
         let full = columnText(stmt, index: 8)
         var sig: ImageSignature?
-        if let blob = columnData(stmt, index: 9),
-           let decoded = Self.decodeSignature(blob, decoder: decoder),
+        if let decoded = decodeSignatureColumn(stmt, index: 9),
            !decoded.isCorrupt,
            !decoded.isSkippedICloud
         {
@@ -375,9 +374,18 @@ public actor HashCacheStore {
         )
     }
 
-    /// Bulk-loads all valid cached records in a single SQLite scan (avoids 400k actor hops on large libraries).
+    /// Bulk-loads all valid cached records in a single SQLite scan (zero intermediate Data copies on APD1 blobs).
     public func loadAll() throws -> [String: CachedAssetRecord] {
         guard let db else { return [:] }
+        var rowCount = 16_384
+        var countStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM asset_hashes;", -1, &countStmt, nil) == SQLITE_OK {
+            if sqlite3_step(countStmt) == SQLITE_ROW {
+                rowCount = max(16_384, Int(sqlite3_column_int64(countStmt, 0)))
+            }
+            sqlite3_finalize(countStmt)
+        }
+
         let sql = """
         SELECT asset_id, mod_timestamp, byte_size, pixel_width, pixel_height, duration, filename, uti, partial_sha256, full_sha256, signature_json
         FROM asset_hashes;
@@ -389,7 +397,7 @@ public actor HashCacheStore {
         defer { sqlite3_finalize(stmt) }
 
         var results: [String: CachedAssetRecord] = [:]
-        results.reserveCapacity(16_384)
+        results.reserveCapacity(rowCount)
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let assetID = columnText(stmt, index: 0) else { continue }
@@ -403,8 +411,7 @@ public actor HashCacheStore {
             let partial = columnText(stmt, index: 8)
             let full = columnText(stmt, index: 9)
             var sig: ImageSignature?
-            if let blob = columnData(stmt, index: 10),
-               let decoded = Self.decodeSignature(blob, decoder: decoder),
+            if let decoded = decodeSignatureColumn(stmt, index: 10),
                !decoded.isCorrupt,
                !decoded.isSkippedICloud
             {
@@ -545,12 +552,21 @@ public actor HashCacheStore {
         return String(cString: ptr)
     }
 
-    private func columnData(_ stmt: OpaquePointer?, index: Int32) -> Data? {
+    /// Decodes a signature column directly from SQLite's page buffer without copying APD1 blobs into intermediate Data.
+    private func decodeSignatureColumn(_ stmt: OpaquePointer?, index: Int32) -> ImageSignature? {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
               let ptr = sqlite3_column_blob(stmt, index)
         else { return nil }
         let count = Int(sqlite3_column_bytes(stmt, index))
-        return Data(bytes: ptr, count: count)
+        guard count > 0 else { return nil }
+        let raw = UnsafeRawBufferPointer(start: ptr, count: count)
+        if count >= 12,
+           raw[0] == 0x41, raw[1] == 0x50, raw[2] == 0x44, raw[3] == 0x31
+        {
+            return Self.decodeSignatureBinaryBuffer(raw)
+        }
+        let blob = Data(bytes: ptr, count: count)
+        return try? decoder.decode(ImageSignature.self, from: blob)
     }
 
     // MARK: - Compact Little-Endian Binary Signature Codec ("APD1") with Legacy JSON Fallback
@@ -560,9 +576,9 @@ public actor HashCacheStore {
     /// Encodes an `ImageSignature` into a compact binary blob (~108 B for standard photos vs ~430 B JSON,
     /// and raw little-endian float bytes for Apple Vision embeddings with zero Base64 overhead).
     public static func encodeSignatureBinary(_ sig: ImageSignature) -> Data {
-        let pCount = min(255, sig.pHashes.count)
-        let dCount = min(255, sig.dHashes.count)
-        let wCount = min(255, sig.wHashes.count)
+        let pCount = Int(sig.pCount)
+        let dCount = Int(sig.dCount)
+        let wCount = Int(sig.wCount)
         let vCount = min(255, sig.visionPrints.count)
         let vfCount = min(255, sig.videoRotationalFrameHashes.count)
         var flags: UInt8 = 0
@@ -594,9 +610,9 @@ public actor HashCacheStore {
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
 
-        for i in 0..<pCount { appendUInt64(sig.pHashes[i]) }
-        for i in 0..<dCount { appendUInt64(sig.dHashes[i]) }
-        for i in 0..<wCount { appendUInt64(sig.wHashes[i]) }
+        for i in 0..<pCount { appendUInt64(sig.pTuple[i]) }
+        for i in 0..<dCount { appendUInt64(sig.dTuple[i]) }
+        for i in 0..<wCount { appendUInt64(sig.wTuple[i]) }
 
         for i in 0..<vCount {
             let printData = sig.visionPrints[i]
@@ -618,88 +634,89 @@ public actor HashCacheStore {
     /// Decodes either compact `APD1` binary blobs or legacy `v1.0.0–v1.0.4` JSON blobs.
     public static func decodeSignature(_ blob: Data, decoder: JSONDecoder = JSONDecoder()) -> ImageSignature? {
         if blob.count >= 12 {
-            let isAPD1 = blob.withUnsafeBytes { raw -> Bool in
-                guard raw.count >= 4 else { return false }
-                return raw[0] == 0x41 && raw[1] == 0x50 && raw[2] == 0x44 && raw[3] == 0x31
+            let decoded: ImageSignature? = blob.withUnsafeBytes { raw in
+                guard raw.count >= 12,
+                      raw[0] == 0x41, raw[1] == 0x50, raw[2] == 0x44, raw[3] == 0x31
+                else { return nil }
+                return decodeSignatureBinaryBuffer(raw)
             }
-            if isAPD1 {
-                return decodeSignatureBinary(blob)
-            }
+            if let decoded { return decoded }
         }
         return try? decoder.decode(ImageSignature.self, from: blob)
     }
 
-    private static func decodeSignatureBinary(_ blob: Data) -> ImageSignature? {
-        blob.withUnsafeBytes { raw -> ImageSignature? in
-            let len = raw.count
-            guard len >= 12 else { return nil }
-            let flags = raw[4]
-            let pCount = Int(raw[5])
-            let dCount = Int(raw[6])
-            let wCount = Int(raw[7])
-            let vCount = Int(raw[8])
-            let vfCount = Int(raw[9])
+    private static func decodeSignatureBinaryBuffer(_ raw: UnsafeRawBufferPointer) -> ImageSignature? {
+        let len = raw.count
+        guard len >= 12, let base = raw.baseAddress else { return nil }
+        let flags = raw[4]
+        let pCount = Int(raw[5])
+        let dCount = Int(raw[6])
+        let wCount = Int(raw[7])
+        let vCount = Int(raw[8])
+        let vfCount = Int(raw[9])
 
-            var offset = 12
-            func readUInt64() -> UInt64? {
-                guard offset + 8 <= len else { return nil }
-                var val: UInt64 = 0
-                withUnsafeMutableBytes(of: &val) { dst in
-                    dst.copyMemory(from: UnsafeRawBufferPointer(start: raw.baseAddress!.advanced(by: offset), count: 8))
-                }
-                offset += 8
-                return UInt64(littleEndian: val)
+        var offset = 12
+        @inline(__always)
+        func readUInt64() -> UInt64? {
+            guard len - offset >= 8 else { return nil }
+            var val: UInt64 = 0
+            withUnsafeMutableBytes(of: &val) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(start: base.advanced(by: offset), count: 8))
             }
-            func readUInt32() -> UInt32? {
-                guard offset + 4 <= len else { return nil }
-                var val: UInt32 = 0
-                withUnsafeMutableBytes(of: &val) { dst in
-                    dst.copyMemory(from: UnsafeRawBufferPointer(start: raw.baseAddress!.advanced(by: offset), count: 4))
-                }
-                offset += 4
-                return UInt32(littleEndian: val)
+            offset &+= 8
+            return UInt64(littleEndian: val)
+        }
+        @inline(__always)
+        func readUInt32() -> UInt32? {
+            guard len - offset >= 4 else { return nil }
+            var val: UInt32 = 0
+            withUnsafeMutableBytes(of: &val) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(start: base.advanced(by: offset), count: 4))
             }
+            offset &+= 4
+            return UInt32(littleEndian: val)
+        }
 
-            var pHashes: [UInt64] = []
-            pHashes.reserveCapacity(pCount)
-            for _ in 0..<pCount {
-                guard let v = readUInt64() else { return nil }
-                pHashes.append(v)
-            }
+        var pTuple = SIMD4<UInt64>.zero
+        for i in 0..<pCount {
+            guard let v = readUInt64() else { return nil }
+            if i < 4 { pTuple[i] = v }
+        }
 
-            var dHashes: [UInt64] = []
-            dHashes.reserveCapacity(dCount)
-            for _ in 0..<dCount {
-                guard let v = readUInt64() else { return nil }
-                dHashes.append(v)
-            }
+        var dTuple = SIMD4<UInt64>.zero
+        for i in 0..<dCount {
+            guard let v = readUInt64() else { return nil }
+            if i < 4 { dTuple[i] = v }
+        }
 
-            var wHashes: [UInt64] = []
-            wHashes.reserveCapacity(wCount)
-            for _ in 0..<wCount {
-                guard let v = readUInt64() else { return nil }
-                wHashes.append(v)
-            }
+        var wTuple = SIMD4<UInt64>.zero
+        for i in 0..<wCount {
+            guard let v = readUInt64() else { return nil }
+            if i < 4 { wTuple[i] = v }
+        }
 
-            var visionPrints: [Data] = []
+        var visionPrints: [Data] = []
+        if vCount > 0 {
             visionPrints.reserveCapacity(vCount)
             for _ in 0..<vCount {
                 guard let byteLen = readUInt32() else { return nil }
                 let count = Int(byteLen)
-                guard count >= 0, offset + count <= len else { return nil }
-                let chunk = Data(bytes: raw.baseAddress!.advanced(by: offset), count: count)
-                offset += count
+                guard count >= 0, count <= len - offset else { return nil }
+                let chunk = Data(bytes: base.advanced(by: offset), count: count)
+                offset &+= count
                 visionPrints.append(chunk)
             }
+        }
 
-            var videoRotational: [[UInt64]] = []
-            var videoPrimary: [UInt64] = []
+        var videoRotational: [[UInt64]] = []
+        var videoPrimary: [UInt64] = []
+        if vfCount > 0 {
             videoRotational.reserveCapacity(vfCount)
             videoPrimary.reserveCapacity(vfCount)
             for _ in 0..<vfCount {
                 guard offset < len else { return nil }
                 let rCount = Int(raw[offset])
-                offset += 1
+                offset &+= 1
                 var rots: [UInt64] = []
                 rots.reserveCapacity(rCount)
                 for _ in 0..<rCount {
@@ -711,17 +728,20 @@ public actor HashCacheStore {
                     videoPrimary.append(first)
                 }
             }
-
-            return ImageSignature(
-                pHashes: pHashes,
-                dHashes: dHashes,
-                wHashes: wHashes,
-                visionPrints: visionPrints,
-                videoFrameHashes: videoPrimary,
-                videoRotationalFrameHashes: videoRotational,
-                isCorrupt: (flags & 0x01) != 0,
-                isSkippedICloud: (flags & 0x02) != 0
-            )
         }
+
+        return ImageSignature(
+            pTuple: pTuple,
+            pCount: UInt8(min(4, pCount)),
+            dTuple: dTuple,
+            dCount: UInt8(min(4, dCount)),
+            wTuple: wTuple,
+            wCount: UInt8(min(4, wCount)),
+            visionPrints: visionPrints,
+            videoFrameHashes: videoPrimary,
+            videoRotationalFrameHashes: videoRotational,
+            isCorrupt: (flags & 0x01) != 0,
+            isSkippedICloud: (flags & 0x02) != 0
+        )
     }
 }

@@ -84,10 +84,13 @@ public enum MatchTier: String, Sendable, Codable {
 }
 
 public struct ImageSignature: Hashable, Sendable, Codable {
-    /// Four dihedral rotations (0, 90, 180, 270 degrees) of 64-bit hashes.
-    public let pHashes: [UInt64]
-    public let dHashes: [UInt64]
-    public let wHashes: [UInt64]
+    /// Four dihedral rotations (0, 90, 180, 270 degrees) packed inline in SIMD4 registers (zero heap allocations).
+    public let pTuple: SIMD4<UInt64>
+    public let dTuple: SIMD4<UInt64>
+    public let wTuple: SIMD4<UInt64>
+    public let pCount: UInt8
+    public let dCount: UInt8
+    public let wCount: UInt8
     /// Up to four dihedral rotations (0, 90, 180, 270 degrees) of L2-normalized Vision feature print vectors.
     public let visionPrints: [Data]
     /// Canonical 0-degree video keyframe pHashes.
@@ -97,8 +100,77 @@ public struct ImageSignature: Hashable, Sendable, Codable {
     public let isCorrupt: Bool
     public let isSkippedICloud: Bool
 
+    public var pHashes: [UInt64] { Self.unpack(pTuple, count: pCount) }
+    public var dHashes: [UInt64] { Self.unpack(dTuple, count: dCount) }
+    public var wHashes: [UInt64] { Self.unpack(wTuple, count: wCount) }
+
     public var visionPrint: Data? {
         visionPrints.first
+    }
+
+    @inline(__always)
+    public func hashTuple(for algorithm: PerceptualAlgorithm) -> (hashes: SIMD4<UInt64>, count: Int) {
+        switch algorithm {
+        case .pHash, .visionFeaturePrint:
+            return (pTuple, Int(pCount))
+        case .dHash:
+            return (dTuple, Int(dCount))
+        case .wHash:
+            return (wTuple, Int(wCount))
+        }
+    }
+
+    @inline(__always)
+    private static func pack(_ values: [UInt64]) -> (SIMD4<UInt64>, UInt8) {
+        let count = min(4, values.count)
+        let v0 = count > 0 ? values[0] : 0
+        let v1 = count > 1 ? values[1] : 0
+        let v2 = count > 2 ? values[2] : 0
+        let v3 = count > 3 ? values[3] : 0
+        return (SIMD4<UInt64>(v0, v1, v2, v3), UInt8(count))
+    }
+
+    @inline(__always)
+    private static func unpack(_ tuple: SIMD4<UInt64>, count: UInt8) -> [UInt64] {
+        switch count {
+        case 0: return []
+        case 1: return [tuple[0]]
+        case 2: return [tuple[0], tuple[1]]
+        case 3: return [tuple[0], tuple[1], tuple[2]]
+        default: return [tuple[0], tuple[1], tuple[2], tuple[3]]
+        }
+    }
+
+    public init(
+        pTuple: SIMD4<UInt64>,
+        pCount: UInt8,
+        dTuple: SIMD4<UInt64>,
+        dCount: UInt8,
+        wTuple: SIMD4<UInt64>,
+        wCount: UInt8,
+        visionPrints: [Data] = [],
+        videoFrameHashes: [UInt64] = [],
+        videoRotationalFrameHashes: [[UInt64]] = [],
+        isCorrupt: Bool,
+        isSkippedICloud: Bool = false
+    ) {
+        self.pTuple = pTuple
+        self.pCount = min(4, pCount)
+        self.dTuple = dTuple
+        self.dCount = min(4, dCount)
+        self.wTuple = wTuple
+        self.wCount = min(4, wCount)
+        self.visionPrints = visionPrints
+        self.videoFrameHashes = videoFrameHashes
+        if !videoRotationalFrameHashes.isEmpty {
+            self.videoRotationalFrameHashes = videoRotationalFrameHashes
+        } else if !videoFrameHashes.isEmpty {
+            self.videoRotationalFrameHashes = videoFrameHashes.map { [$0] }
+        } else {
+            self.videoRotationalFrameHashes = []
+        }
+        self.isCorrupt = isCorrupt
+        self.isSkippedICloud = isSkippedICloud
     }
 
     public init(
@@ -112,26 +184,30 @@ public struct ImageSignature: Hashable, Sendable, Codable {
         isCorrupt: Bool,
         isSkippedICloud: Bool = false
     ) {
-        self.pHashes = pHashes
-        self.dHashes = dHashes
-        self.wHashes = wHashes
+        let p = Self.pack(pHashes)
+        let d = Self.pack(dHashes)
+        let w = Self.pack(wHashes)
+        let prints: [Data]
         if let visionPrints {
-            self.visionPrints = visionPrints
+            prints = visionPrints
         } else if let visionPrint {
-            self.visionPrints = [visionPrint]
+            prints = [visionPrint]
         } else {
-            self.visionPrints = []
+            prints = []
         }
-        self.videoFrameHashes = videoFrameHashes
-        if !videoRotationalFrameHashes.isEmpty {
-            self.videoRotationalFrameHashes = videoRotationalFrameHashes
-        } else if !videoFrameHashes.isEmpty {
-            self.videoRotationalFrameHashes = videoFrameHashes.map { [$0] }
-        } else {
-            self.videoRotationalFrameHashes = []
-        }
-        self.isCorrupt = isCorrupt
-        self.isSkippedICloud = isSkippedICloud
+        self.init(
+            pTuple: p.0,
+            pCount: p.1,
+            dTuple: d.0,
+            dCount: d.1,
+            wTuple: w.0,
+            wCount: w.1,
+            visionPrints: prints,
+            videoFrameHashes: videoFrameHashes,
+            videoRotationalFrameHashes: videoRotationalFrameHashes,
+            isCorrupt: isCorrupt,
+            isSkippedICloud: isSkippedICloud
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -401,19 +477,22 @@ public struct ScanSession: Sendable {
     public let scannedCount: Int
     public let cacheHitCount: Int
     public let skippedICloudCount: Int
+    public let elapsedSeconds: Double
 
     public init(
         records: [ScannedItemRecord],
         groups: [DuplicateGroup],
         scannedCount: Int,
         cacheHitCount: Int,
-        skippedICloudCount: Int = 0
+        skippedICloudCount: Int = 0,
+        elapsedSeconds: Double = 0
     ) {
         self.records = records
         self.groups = groups
         self.scannedCount = scannedCount
         self.cacheHitCount = cacheHitCount
         self.skippedICloudCount = skippedICloudCount
+        self.elapsedSeconds = elapsedSeconds
     }
 }
 
@@ -469,5 +548,55 @@ public struct KeepPolicy: Sendable, Codable, Equatable {
             return asset.id
         }
         return (keeper.id, stageIDs)
+    }
+
+    /// Explains the exact top-priority rule that elected `keeper` ahead of `candidate`.
+    public func decisionReason(keeper: CandidateAsset, over candidate: CandidateAsset) -> String {
+        if !keeper.isCorrupt && candidate.isCorrupt {
+            return "Intact decode over corrupt media"
+        }
+        let keeperLocked = keeper.inProtectedAlbum || (protectFavorites && keeper.isFavorite)
+        let candLocked = candidate.inProtectedAlbum || (protectFavorites && candidate.isFavorite)
+        if keeperLocked && !candLocked {
+            if keeper.inProtectedAlbum { return "Locked in Protected Album" }
+            return "Locked Favorite"
+        }
+        if keeper.formatFidelity != candidate.formatFidelity {
+            return keeper.formatFidelity > candidate.formatFidelity
+                ? "Higher format fidelity (\(keeper.formatLabel) over \(candidate.formatLabel))"
+                : "Manual keeper override (\(keeper.formatLabel) vs \(candidate.formatLabel))"
+        }
+        if keeper.mediaKind != candidate.mediaKind {
+            return keeper.mediaKind > candidate.mediaKind
+                ? "Preserves \(keeper.mediaKind.rawValue) over \(candidate.mediaKind.rawValue)"
+                : "Manual keeper override"
+        }
+        if keeper.pixelCount != candidate.pixelCount {
+            return keeper.pixelCount > candidate.pixelCount
+                ? "Higher resolution (\(keeper.megapixelsText) over \(candidate.megapixelsText))"
+                : "Manual keeper override"
+        }
+        if keeper.byteSize != candidate.byteSize && keeper.byteSize > 0 && candidate.byteSize > 0 {
+            let kSize = ByteCountFormatter.string(fromByteCount: keeper.byteSize, countStyle: .file)
+            let cSize = ByteCountFormatter.string(fromByteCount: candidate.byteSize, countStyle: .file)
+            return keeper.byteSize > candidate.byteSize
+                ? "Higher bitrate / size (\(kSize) over \(cSize))"
+                : "Manual keeper override"
+        }
+        if keeper.hasLocation != candidate.hasLocation && keeper.hasLocation {
+            return "Retains GPS location metadata"
+        }
+        if keeper.creationDate != nil && candidate.creationDate == nil {
+            return "Retains EXIF capture date"
+        }
+        if let lDate = keeper.creationDate, let rDate = candidate.creationDate, lDate != rDate {
+            if timePreference == .oldest && lDate < rDate {
+                return "Earliest capture timestamp"
+            }
+            if timePreference == .newest && lDate > rDate {
+                return "Newest capture timestamp"
+            }
+        }
+        return "Deterministic tie-break (identical metadata)"
     }
 }

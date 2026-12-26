@@ -23,6 +23,16 @@ public enum GroupSortOrder: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum GroupFilterMode: String, CaseIterable, Identifiable {
+    case all = "All"
+    case exact = "Exact"
+    case visual = "Visual"
+    case video = "Video"
+    case unstaged = "Unstaged"
+
+    public var id: String { rawValue }
+}
+
 @MainActor
 @Observable
 final class ScanViewModel {
@@ -97,6 +107,7 @@ final class ScanViewModel {
     // MARK: - Scan & Staging State
     private(set) var isScanning = false
     private(set) var isStaging = false
+    private(set) var isExporting = false
     private(set) var progress: ScanProgress?
     private(set) var groups: [DuplicateGroup] = []
     private(set) var totalStageableCount: Int = 0
@@ -104,9 +115,51 @@ final class ScanViewModel {
     private(set) var scannedAssetCount = 0
     private(set) var cacheHitCount = 0
     private(set) var skippedICloudCount = 0
+    private(set) var lastScanElapsedSeconds: Double = 0
     private(set) var hasCompletedScan = false
     private(set) var lastScanAllowedICloud: Bool?
     private(set) var availableAlbums: [UserAlbumInfo] = []
+
+    var filterMode: GroupFilterMode = .all {
+        didSet {
+            if let cur = selectedGroupID,
+               !visibleGroups.contains(where: { $0.id == cur })
+            {
+                selectedGroupID = visibleGroups.first?.id
+            }
+        }
+    }
+
+    var visibleGroups: [DuplicateGroup] {
+        switch filterMode {
+        case .all:
+            return groups
+        case .exact:
+            return groups.filter { $0.matchTier == .exactSHA256 }
+        case .visual:
+            return groups.filter { $0.matchTier == .perceptualImage }
+        case .video:
+            return groups.filter { $0.matchTier == .videoKeyframes }
+        case .unstaged:
+            return groups.filter { !stageableAssets(for: $0).isEmpty }
+        }
+    }
+
+    func count(for filter: GroupFilterMode) -> Int {
+        switch filter {
+        case .all: return groups.count
+        case .exact: return groups.reduce(0) { $0 + ($1.matchTier == .exactSHA256 ? 1 : 0) }
+        case .visual: return groups.reduce(0) { $0 + ($1.matchTier == .perceptualImage ? 1 : 0) }
+        case .video: return groups.reduce(0) { $0 + ($1.matchTier == .videoKeyframes ? 1 : 0) }
+        case .unstaged: return groups.reduce(0) { $0 + (stageableAssets(for: $1).isEmpty ? 0 : 1) }
+        }
+    }
+
+    var scanThroughputText: String? {
+        guard hasCompletedScan, scannedAssetCount > 0, lastScanElapsedSeconds > 0.001 else { return nil }
+        let rate = Int((Double(scannedAssetCount) / lastScanElapsedSeconds).rounded())
+        return "\(rate.formatted())/s · \(String(format: "%.2fs", lastScanElapsedSeconds))"
+    }
 
     var selectedGroupID: String? {
         didSet {
@@ -206,8 +259,18 @@ final class ScanViewModel {
     }
 
     var selectedGroup: DuplicateGroup? {
-        guard let id = selectedGroupID else { return groups.first }
-        return group(withID: id) ?? groups.first
+        if let id = selectedGroupID, let hit = group(withID: id) {
+            return hit
+        }
+        return visibleGroups.first ?? groups.first
+    }
+
+    func sheetNumber(for group: DuplicateGroup) -> Int {
+        (groupIndexByID[group.id] ?? 0) + 1
+    }
+
+    func decisionReason(keeper: CandidateAsset, over candidate: CandidateAsset) -> String {
+        currentPolicy.decisionReason(keeper: keeper, over: candidate)
     }
 
     func activeKeeperID(for group: DuplicateGroup) -> String {
@@ -339,27 +402,29 @@ final class ScanViewModel {
     }
 
     func selectNextGroup() {
-        guard !groups.isEmpty else { return }
+        let list = visibleGroups
+        guard !list.isEmpty else { return }
         guard let currentID = selectedGroup?.id,
-              let idx = groupIndexByID[currentID]
+              let idx = list.firstIndex(where: { $0.id == currentID })
         else {
-            selectedGroupID = groups.first?.id
+            selectedGroupID = list.first?.id
             return
         }
-        let nextIdx = min(groups.count - 1, idx + 1)
-        selectedGroupID = groups[nextIdx].id
+        let nextIdx = min(list.count - 1, idx + 1)
+        selectedGroupID = list[nextIdx].id
     }
 
     func selectPreviousGroup() {
-        guard !groups.isEmpty else { return }
+        let list = visibleGroups
+        guard !list.isEmpty else { return }
         guard let currentID = selectedGroup?.id,
-              let idx = groupIndexByID[currentID]
+              let idx = list.firstIndex(where: { $0.id == currentID })
         else {
-            selectedGroupID = groups.first?.id
+            selectedGroupID = list.first?.id
             return
         }
         let prevIdx = max(0, idx - 1)
-        selectedGroupID = groups[prevIdx].id
+        selectedGroupID = list[prevIdx].id
     }
 
     func buildCurrentExportReport() -> DuplicateExportReport {
@@ -373,42 +438,111 @@ final class ScanViewModel {
             scannedAssetCount: scannedAssetCount,
             preferredKeeperIDs: preferredKeeperAssetIDs,
             excludedAssetIDs: excludedAssetIDs,
-            stagedAssetIDs: stagedAssetIDs
+            stagedAssetIDs: stagedAssetIDs,
+            timePreference: timePreference,
+            scanElapsedSeconds: lastScanElapsedSeconds > 0 ? lastScanElapsedSeconds : nil
         )
     }
 
     func exportReport(format: DuplicateReportFormat) {
-        guard !groups.isEmpty else { return }
+        guard !groups.isEmpty, !isExporting else { return }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.allowedContentTypes = [format == .json ? .json : .commaSeparatedText]
+        switch format {
+        case .html:
+            panel.allowedContentTypes = [.html]
+        case .json:
+            panel.allowedContentTypes = [.json]
+        case .csv:
+            panel.allowedContentTypes = [.commaSeparatedText]
+        }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         let stamp = formatter.string(from: Date())
-        panel.nameFieldStringValue = "apple-photos-dedupe-report-\(stamp).\(format.fileExtension)"
-        panel.prompt = "Export Report"
-        panel.message = "Save a dry-run duplicate report (\(format == .json ? "JSON" : "CSV")) before staging."
+        let prefix = format == .html ? "apple-photos-dedupe-contact-sheet" : "apple-photos-dedupe-report"
+        panel.nameFieldStringValue = "\(prefix)-\(stamp).\(format.fileExtension)"
+        panel.prompt = "Export"
+        let formatLabel = format == .html ? "HTML Contact Sheet" : (format == .json ? "JSON" : "CSV")
+        panel.message = "Save a dry-run duplicate report (\(formatLabel)) before staging."
 
         isModalPanelOpen = true
         let response = panel.runModal()
         isModalPanelOpen = false
         guard response == .OK, let destURL = panel.url else { return }
+
+        let report = buildCurrentExportReport()
+        if format == .html {
+            let groupsSnapshot = Array(groups.prefix(120))
+            isExporting = true
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.isExporting = false }
+                var thumbs: [String: Data] = [:]
+                thumbs.reserveCapacity(groupsSnapshot.count * 2)
+                for grp in groupsSnapshot {
+                    for asset in grp.assets where thumbs[asset.id] == nil {
+                        if let img = await self.thumbnail(for: asset, targetPixelSize: 320),
+                           let jpeg = Self.encodeJPEGThumbnail(img, quality: 0.78)
+                        {
+                            thumbs[asset.id] = jpeg
+                        }
+                    }
+                }
+                let htmlData = await Task.detached(priority: .userInitiated) {
+                    DuplicateReportExporter.encodeHTML(report, thumbnailsByAssetID: thumbs)
+                }.value
+                do {
+                    try htmlData.write(to: destURL, options: .atomic)
+                    self.statusBanner = "Exported archival HTML contact sheet (\(self.groups.count) \(self.groups.count == 1 ? "group" : "groups")) to \(destURL.lastPathComponent)."
+                } catch {
+                    self.errorMessage = "Could not export HTML contact sheet: \(error.localizedDescription)"
+                }
+            }
+            return
+        }
+
         do {
-            let report = buildCurrentExportReport()
             let data: Data
             switch format {
+            case .html:
+                data = DuplicateReportExporter.encodeHTML(report)
             case .json:
                 data = try DuplicateReportExporter.encodeJSON(report)
             case .csv:
                 data = DuplicateReportExporter.encodeCSV(report)
             }
             try data.write(to: destURL, options: .atomic)
-            statusBanner = "Exported \(format == .json ? "JSON" : "CSV") report (\(groups.count) \(groups.count == 1 ? "group" : "groups")) to \(destURL.lastPathComponent)."
+            statusBanner = "Exported \(formatLabel) report (\(groups.count) \(groups.count == 1 ? "group" : "groups")) to \(destURL.lastPathComponent)."
         } catch {
             errorMessage = "Could not export report: \(error.localizedDescription)"
         }
+    }
+
+    private nonisolated static func encodeJPEGThumbnail(_ image: NSImage, quality: CGFloat) -> Data? {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
+    }
+
+    /// Generates an amplified optical difference heatmap comparing keeper vs. candidate for the Loupe.
+    func differenceImage(keeper: CandidateAsset, candidate: CandidateAsset) async -> NSImage? {
+        async let keeperImg = thumbnail(for: keeper, targetPixelSize: 1200)
+        async let candImg = thumbnail(for: candidate, targetPixelSize: 1200)
+        guard let kNS = await keeperImg,
+              let cNS = await candImg,
+              let kCG = kNS.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let cCG = cNS.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else {
+            return nil
+        }
+        return await Task.detached(priority: .userInitiated) {
+            guard let diffCG = PerceptualHasher.renderDifferenceCGImage(keeper: kCG, candidate: cCG, maxDimension: 1200) else {
+                return nil
+            }
+            return NSImage(cgImage: diffCG, size: NSSize(width: diffCG.width, height: diffCG.height))
+        }.value
     }
 
     func revealInFinder(_ asset: CandidateAsset) {
@@ -522,6 +656,8 @@ final class ScanViewModel {
                 self.scannedAssetCount = session.scannedCount
                 self.cacheHitCount = session.cacheHitCount
                 self.skippedICloudCount = session.skippedICloudCount
+                self.lastScanElapsedSeconds = session.elapsedSeconds
+                self.filterMode = .all
                 self.hasCompletedScan = true
                 self.selectedGroupID = ordered.first?.id
                 self.isScanning = false
@@ -840,6 +976,8 @@ final class ScanViewModel {
         loupeCandidate = nil
         confirmTrashSelectedGroup = false
         skippedICloudCount = 0
+        lastScanElapsedSeconds = 0
+        filterMode = .all
         lastScanAllowedICloud = nil
         hasCompletedScan = false
         statusBanner = nil

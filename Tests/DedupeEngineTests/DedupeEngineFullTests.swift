@@ -1228,4 +1228,141 @@ struct DedupeEngineFullTests {
             ) == .useImage
         )
     }
+
+    @Test("Archival HTML contact-sheet export escapes untrusted HTML, embeds JPEG thumbnails, and includes decision reasons")
+    func htmlContactSheetReportEscapesUntrustedStringsAndEmbedsThumbnails() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let keeper = CandidateAsset(
+            id: "k1",
+            filename: "IMG_RAW_<script>alert(1)</script>.DNG",
+            pixelWidth: 8064,
+            pixelHeight: 6048,
+            byteSize: 42_000_000,
+            creationDate: baseDate,
+            isFavorite: true,
+            hasLocation: true
+        )
+        let cand = CandidateAsset(
+            id: "c1",
+            filename: "\"evil\" & <b>copy</b>.JPG",
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            byteSize: 2_400_000,
+            creationDate: baseDate.addingTimeInterval(10)
+        )
+        let group = DuplicateGroup(
+            matchTier: .perceptualImage,
+            similarityPercent: 96,
+            assets: [keeper, cand],
+            keeperID: keeper.id,
+            stageIDs: [cand.id]
+        )
+
+        let report = DuplicateReportExporter.buildReport(
+            groups: [group],
+            source: "Apple Photos",
+            algorithm: .pHash,
+            similarityThresholdPercent: 92,
+            matchRotations: true,
+            protectFavorites: true,
+            scannedAssetCount: 50_000,
+            scanElapsedSeconds: 0.50
+        )
+        #expect(report.groups[0].items[1].decisionReason == "Locked Favorite")
+
+        let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let htmlData = DuplicateReportExporter.encodeHTML(report, thumbnailsByAssetID: ["k1": fakeJPEG])
+        let html = try #require(String(data: htmlData, encoding: .utf8))
+
+        #expect(!html.contains("<script>alert(1)</script>"))
+        #expect(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+        #expect(html.contains("&quot;evil&quot; &amp; &lt;b&gt;copy&lt;/b&gt;.JPG"))
+        #expect(html.contains("data:image/jpeg;base64,/9j/2Q=="))
+        #expect(html.contains("Locked Favorite"))
+        #expect(html.contains("100,000 items/s"))
+    }
+
+    @Test("Optical difference map stays uniform charcoal for identical frames and highlights pixel edits")
+    func opticalDifferenceMapHighlightsPixelEditsAndMatchesIdenticalFrames() throws {
+        func makeImage(withWhitePatch: Bool) throws -> CGImage {
+            let w = 64, h = 64
+            let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = (y * w + x) * 4
+                    let isPatch = withWhitePatch && x >= 24 && x < 40 && y >= 24 && y < 40
+                    buf[i] = isPatch ? 250 : UInt8((x * 3 + y * 2) % 200)
+                    buf[i + 1] = isPatch ? 250 : UInt8((x * 2 + y * 3) % 200)
+                    buf[i + 2] = isPatch ? 250 : UInt8((x + y * 4) % 200)
+                    buf[i + 3] = 255
+                }
+            }
+            let ctx = try #require(CGContext(
+                data: &buf,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ))
+            return try #require(ctx.makeImage())
+        }
+
+        let imgA = try makeImage(withWhitePatch: false)
+        let imgB = try makeImage(withWhitePatch: true)
+
+        let sameDiff = try #require(PerceptualHasher.renderDifferenceCGImage(keeper: imgA, candidate: imgA, maxDimension: 64))
+        let editDiff = try #require(PerceptualHasher.renderDifferenceCGImage(keeper: imgA, candidate: imgB, maxDimension: 64))
+
+        func maxRedChannel(_ img: CGImage) -> UInt8 {
+            let w = img.width, h = img.height
+            var px = [UInt8](repeating: 0, count: w * h * 4)
+            let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )!
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var maxR: UInt8 = 0
+            for i in stride(from: 0, to: px.count, by: 4) {
+                if px[i] > maxR { maxR = px[i] }
+            }
+            return maxR
+        }
+
+        // Identical frames render uniform darkroom charcoal (R == 22); edited patch jumps to bright crimson/ivory (R > 220).
+        #expect(maxRedChannel(sameDiff) <= 30)
+        #expect(maxRedChannel(editDiff) >= 220)
+    }
+
+    @Test("Norouzi-Punjani-Fleet exact MIH table pruning finds every 4-bit and 5-bit neighbor regardless of error block layout")
+    func norouziPunjaniFleetExactMIHPruningNeverMissesEdgeCase() {
+        let base: UInt64 = 0xA5A5_5A5A_1234_5678
+        // Distribute 4 errors (94%, r=4, m=4 -> pass1Tables=1) with 1 error in EVERY single 16-bit block (0,1,2,3):
+        let err4: UInt64 = (1 << 3) | (1 << 20) | (1 << 37) | (1 << 55)
+        // Distribute 5 errors (92%, r=5, m=4 -> pass1Tables=2) with 2 errors in block 0, 1 error in blocks 1, 2, 3:
+        let err5Block0Heavy: UInt64 = (1 << 1) | (1 << 2) | (1 << 19) | (1 << 36) | (1 << 52)
+        // Distribute 5 errors with 2 errors in block 1, 1 error in blocks 0, 2, 3:
+        let err5Block1Heavy: UInt64 = (1 << 1) | (1 << 18) | (1 << 19) | (1 << 36) | (1 << 52)
+        // Distribute 5 errors with 2 errors in block 3, 1 error in blocks 0, 1, 2:
+        let err5Block3Heavy: UInt64 = (1 << 1) | (1 << 19) | (1 << 36) | (1 << 51) | (1 << 52)
+
+        let items4: [(id: String, sig: ImageSignature)] = [
+            ("base", ImageSignature(pHashes: [base], dHashes: [0], wHashes: [0], isCorrupt: false)),
+            ("err4", ImageSignature(pHashes: [base ^ err4], dHashes: [0], wHashes: [0], isCorrupt: false)),
+        ]
+        let c94 = BKTreeClusterer.cluster(items: items4, algorithm: .pHash, minSimilarityPercent: 94, matchRotations: false)
+        #expect(c94.count == 1 && Set(c94[0].memberIDs) == Set(["base", "err4"]))
+
+        for (label, mask) in [("b0", err5Block0Heavy), ("b1", err5Block1Heavy), ("b3", err5Block3Heavy)] {
+            let pair: [(id: String, sig: ImageSignature)] = [
+                ("base", ImageSignature(pHashes: [base], dHashes: [0], wHashes: [0], isCorrupt: false)),
+                (label, ImageSignature(pHashes: [base ^ mask], dHashes: [0], wHashes: [0], isCorrupt: false)),
+            ]
+            let c92 = BKTreeClusterer.cluster(items: pair, algorithm: .pHash, minSimilarityPercent: 92, matchRotations: false)
+            #expect(c92.count == 1 && Set(c92[0].memberIDs) == Set(["base", label]), "Missed 5-bit neighbor for layout \(label)")
+        }
+    }
 }

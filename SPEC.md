@@ -25,14 +25,14 @@ Instead of deleting assets automatically, `apple-photos-dedupe` stages non-keepe
 - **Apple Photos**: Runs bounded parallel PhotoKit thumbnail analysis first, clusters via Pigeonhole Multi-Index Hashing, returns groups immediately, and streams public `PHAssetResourceManager.requestData` lazily on inspected groups to compute exact byte counts and `SHA-256` digests without private KVC calls.
 
 ### Tier 2: Perceptual Image Similarity and Decode Guard
-- Decodes EXIF-oriented `256x256` thumbnails (`512x512` for `Apple Vision`) via `ImageIO` / PhotoKit (`.highQualityFormat`, `.fast` resize), distinguishes uncached iCloud-only items from corrupt payloads, and refuses to elect corrupt files or poison the SQLite cache.
-- Selectable modes:
+- Decodes EXIF-oriented thumbnails via embedded EXIF fast-path (`kCGImageSourceCreateThumbnailFromImageIfAbsent` >= `48 px`, fallback `128 px` / `512 px` for Vision) or `PHCachingImageManager` `.fastFormat` (`96 px` thumbnail strip) with deferred `PHAssetResource` metadata hydration and full-image readability verification strictly on matched duplicate groups.
+- Zero-allocation `19.4 KB` stack-slab hashing with in-place Hoare quickselect median and inline `SIMD4<UInt64>` signature storage across:
   1. **`pHash` (`64`-bit 2D-DCT)** via truncated `Accelerate` (`vDSP`) matrix multiplies over `64` pure AC coefficients (excluding DC `[0,0]` for uniform brightness invariance, with quantized luminance fallback for featureless solid-color frames).
   2. **`dHash` (Gradient)** — `64`-bit horizontal luminance gradient hash using precomputed uniform fractional box weights.
-  3. **`wHash` (Haar Wavelet)** — `64`-bit two-level 2D Haar wavelet signature.
-  4. **`Apple Vision`** — four-orientation (`0°`, `90°`, `180°`, `270°`) L2-normalized `VNGenerateImageFeaturePrintRequest` cosine similarity via `vDSP_dotpr`, backfilled on demand if selected after a fast `pHash` scan.
-- Symmetric dihedral `90°/180°/270°` rotation matching and exact Pigeonhole Multi-Index Hashing (CSR flat tables parallelized across CPU cores, 0-error exact block probes prioritized before 1/2-error probes) paired with star-pivot medoid partitioning (preventing single-linkage burst-chain drift) and cancellable off-main-thread slider re-clustering (`85%..100%`).
-- Compact little-endian `APD1` binary signature persistence inside SQLite WAL (`HashCacheStore`, with transparent legacy JSON read fallback and stale-column invalidation on `mod_timestamp` change).
+  3. **`wHash` (Haar Wavelet)** — `64`-bit fused two-level 2D Haar wavelet signature.
+  4. **`Apple Vision`** — four-orientation (`0°`, `90°`, `180°`, `270°`) L2-normalized `VNGenerateImageFeaturePrintRequest` cosine similarity via `vDSP_dotpr`, backfilled on demand and indexed with a static precomputed `72 × 64` Rademacher LSH table.
+- Symmetric dihedral `90°/180°/270°` rotation matching and exact Pigeonhole Multi-Index Hashing (parallel CSR table construction, Norouzi-Punjani-Fleet exact table pruning, `36 KB` L1-resident open-addressed neighbor dedup, sparse adjacency) paired with star-pivot medoid partitioning and cancellable off-main-thread slider re-clustering (`85%..100%`).
+- Zero-copy little-endian `APD1` binary signature decoding inside SQLite WAL (`HashCacheStore`, with transparent legacy JSON read fallback and stale-column invalidation on `mod_timestamp` change).
 
 ### Tier 3: Video and Live Photo Similarity
 - Parallel duration-sorted sliding-window pre-filter (`max(1.5s, 8% of clip duration)` in `O(V log V + K)`) over unboxed register signatures with star-pivot medoid partitioning.
@@ -57,4 +57,5 @@ Within every duplicate group, assets are ranked by a deterministic tuple (`KeepP
 
 - `PhotoAlbumStager` finds or creates a top-level user album titled `"Review Duplicates"`.
 - Executing **Stage to "Review Duplicates"** adds only unstaged, non-excluded, non-keeper duplicate candidates (deduplicated against existing album members) in `500`-item `PHPhotoLibrary.shared().performChanges` batches.
-- Synchronized Side-by-Side Loupe sheet renders full uncropped frames (`scaledToFit`) with candidate stepping (`Prev` / `Next`), `1.0x..4.0x` slider and trackpad pinch zoom, synchronized panning, container badges (`RAW`, `PNG`, `HEIC`, `JPEG`, `WebP`, `MOV`, `MP4`), and one-click keeper swap.
+- Vintage archival contact-sheet workspace with live group filters (`All`, `Exact`, `Visual`, `Video`, `Unstaged`), throughput telemetry, and self-contained offline **HTML Contact-Sheet**, **JSON**, and **CSV** audit exports.
+- 4-mode Optical Loupe (`Side-by-Side`, draggable `Split Wipe` curtain, `Blink` comparator via `B`, and `4×` amplified pixel `Diff Map` via `D`) with `1.0x..6.0x` synchronized zoom/pan, candidate stepping, explicit Keep-Rule decision reasons, and one-click keeper swap.

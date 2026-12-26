@@ -4,33 +4,35 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>apple-photos-dedupe — Keep the sharpest photo, stage the rest</title>
-  <meta name="description" content="Native macOS Swift app that finds exact, recompressed, cropped, and rotated duplicate photos and videos in Apple Photos, picks one keeper, and stages candidates into a Review Duplicates album.">
+  <title>apple-photos-dedupe — Archival duplicate light-table for macOS</title>
+  <meta name="description" content="Native macOS Swift app that scans Apple Photos and local folders at high speed, inspects duplicates on a vintage contact-sheet light-table with 4-mode optical loupe, and stages redundant copies safely into Review Duplicates.">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
   <link rel="apple-touch-icon" href="assets/icon-256.png">
   <style>
     :root {
-      --bg-light: #fafaf7;
-      --bg-dark: #111315;
-      --surface-light: #ffffff;
-      --surface-dark: #181b1e;
-      --surface-raised-light: #f2f2ed;
-      --surface-raised-dark: #202428;
-      --sidebar-light: #f4f4ef;
-      --sidebar-dark: #14171a;
+      /* Archival ivory light-table & darkroom charcoal ramp */
+      --bg-light: #f6f3eb;
+      --bg-dark: #161513;
+      --surface-light: #fcfaf5;
+      --surface-dark: #1f1d1a;
+      --surface-raised-light: #f0ebe0;
+      --surface-raised-dark: #26231f;
+      --sidebar-light: #ede8dc;
+      --sidebar-dark: #12110f;
 
-      --text-light: #18181b;
-      --text-dark: #f1f3f5;
-      --text-secondary-light: #4a4a52;
-      --text-secondary-dark: #a6aab2;
-      --text-muted-light: #696973;
-      --text-muted-dark: #888d96;
+      --text-light: #1e1c18;
+      --text-dark: #f2eee6;
+      --text-secondary-light: #524d44;
+      --text-secondary-dark: #b3aba0;
+      --text-muted-light: #6d665b;
+      --text-muted-dark: #948d82;
 
-      --border-light: rgba(24, 24, 27, 0.09);
-      --border-dark: rgba(241, 243, 245, 0.09);
-      --border-strong-light: rgba(24, 24, 27, 0.18);
-      --border-strong-dark: rgba(241, 243, 245, 0.20);
+      --border-light: rgba(30, 28, 24, 0.14);
+      --border-dark: rgba(242, 238, 230, 0.14);
+      --border-strong-light: rgba(30, 28, 24, 0.25);
+      --border-strong-dark: rgba(242, 238, 230, 0.26);
 
+      /* cwmoriarty ecosystem accent (milkweed.app green) */
       --accent-light: #2d6a4f;
       --accent-dark: #74c69d;
       --accent-hover-light: #23533d;
@@ -40,15 +42,18 @@
       --on-accent-light: #ffffff;
       --on-accent-dark: #0c1f17;
 
-      --warn-soft-light: rgba(180, 83, 9, 0.10);
-      --warn-soft-dark: rgba(245, 158, 11, 0.14);
-      --warn-ink-light: #92400e;
-      --warn-ink-dark: #fcd34d;
+      --warn-soft-light: rgba(146, 64, 14, 0.11);
+      --warn-soft-dark: rgba(234, 179, 8, 0.15);
+      --warn-ink-light: #854d0e;
+      --warn-ink-dark: #fde047;
 
-      --libleft-fade-solid-light: rgba(250, 250, 247, 0.96);
-      --libleft-fade-mid-light: rgba(250, 250, 247, 0.74);
-      --libleft-fade-solid-dark: rgba(17, 19, 21, 0.96);
-      --libleft-fade-mid-dark: rgba(17, 19, 21, 0.74);
+      --slider-track-light: #c9c1b0;
+      --slider-track-dark: #454038;
+
+      --libleft-fade-solid-light: rgba(246, 243, 235, 0.96);
+      --libleft-fade-mid-light: rgba(246, 243, 235, 0.74);
+      --libleft-fade-solid-dark: rgba(22, 21, 19, 0.96);
+      --libleft-fade-mid-dark: rgba(22, 21, 19, 0.74);
 
       --bg: var(--bg-light);
       --surface: var(--surface-light);
@@ -65,6 +70,7 @@
       --on-accent: var(--on-accent-light);
       --warn-soft: var(--warn-soft-light);
       --warn-ink: var(--warn-ink-light);
+      --slider-track: var(--slider-track-light);
       --libleft-fade-solid: var(--libleft-fade-solid-light);
       --libleft-fade-mid: var(--libleft-fade-mid-light);
 
@@ -84,6 +90,7 @@
         --on-accent: var(--on-accent-dark);
         --warn-soft: var(--warn-soft-dark);
         --warn-ink: var(--warn-ink-dark);
+        --slider-track: var(--slider-track-dark);
         --libleft-fade-solid: var(--libleft-fade-solid-dark);
         --libleft-fade-mid: var(--libleft-fade-mid-dark);
       }
@@ -104,11 +111,13 @@
         --on-accent: light-dark(var(--on-accent-light), var(--on-accent-dark));
         --warn-soft: light-dark(var(--warn-soft-light), var(--warn-soft-dark));
         --warn-ink: light-dark(var(--warn-ink-light), var(--warn-ink-dark));
+        --slider-track: light-dark(var(--slider-track-light), var(--slider-track-dark));
         --libleft-fade-solid: light-dark(var(--libleft-fade-solid-light), var(--libleft-fade-solid-dark));
         --libleft-fade-mid: light-dark(var(--libleft-fade-mid-light), var(--libleft-fade-mid-dark));
       }
 
-      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      --font-serif: "New York", "Iowan Old Style", Georgia, "Times New Roman", serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --ease: cubic-bezier(0.22, 1, 0.36, 1);
 
@@ -151,7 +160,7 @@
     }
 
     .page-wrap {
-      max-width: 1088px;
+      max-width: 1104px;
       margin: 0 auto;
       padding: 0 24px 96px;
     }
@@ -172,8 +181,9 @@
       gap: 10px;
       color: var(--text);
       text-decoration: none;
-      font-size: 16px;
-      font-weight: 600;
+      font-family: var(--font-serif);
+      font-size: 17px;
+      font-weight: 500;
       letter-spacing: -0.01em;
     }
 
@@ -211,7 +221,7 @@
       height: 32px;
       padding: 0 12px;
       border-radius: 8px;
-      background: var(--surface-raised);
+      background: var(--surface);
       border: 1px solid var(--border-strong);
       color: var(--text);
     }
@@ -223,27 +233,28 @@
 
     /* Hero */
     .hero {
-      padding: 64px 0 40px;
+      padding: 56px 0 40px;
     }
 
     .hero-copy {
       max-width: 680px;
-      margin-bottom: 40px;
+      margin-bottom: 36px;
     }
 
     .hero h1 {
       margin: 0 0 16px;
+      font-family: var(--font-serif);
       font-size: clamp(34px, 4.6vw, 52px);
       font-weight: 500;
-      line-height: 1.06;
-      letter-spacing: -0.028em;
+      line-height: 1.08;
+      letter-spacing: -0.022em;
       text-wrap: balance;
     }
 
     .hero-subhead {
       margin: 0 0 28px;
-      max-width: 580px;
-      font-size: 18px;
+      max-width: 600px;
+      font-size: 17px;
       line-height: 1.55;
       color: var(--text-secondary);
     }
@@ -307,13 +318,13 @@
       color: var(--text-muted);
     }
 
-    /* Interactive macOS App Window Preview */
+    /* Interactive Vintage Darkroom Light-Table Window */
     .app-window {
-      border-radius: 16px;
+      border-radius: 14px;
       border: 1px solid var(--border-strong);
       background: var(--surface);
       overflow: hidden;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
+      box-shadow: 0 10px 28px rgba(30, 28, 24, 0.08);
     }
 
     @media (prefers-color-scheme: dark) {
@@ -347,21 +358,44 @@
     }
 
     .window-title {
-      font-size: 13px;
+      font-family: var(--font-serif);
+      font-size: 14px;
       font-weight: 500;
-      color: var(--text-secondary);
+      color: var(--text);
     }
 
-    .window-status {
+    .view-tabs {
+      display: inline-flex;
+      gap: 4px;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--surface-raised);
+      border: 1px solid var(--border);
+    }
+
+    .view-tab {
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
       font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--text-muted);
+      font-size: 11px;
+      cursor: pointer;
+      transition: background-color 140ms var(--ease), color 140ms var(--ease);
+    }
+
+    .view-tab[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--on-accent);
+      font-weight: 600;
     }
 
     .window-body {
       display: grid;
       grid-template-columns: 260px 1fr;
-      min-height: 440px;
+      min-height: 460px;
     }
 
     .window-sidebar {
@@ -387,7 +421,8 @@
     }
 
     .control-label {
-      font-size: 13px;
+      font-family: var(--font-serif);
+      font-size: 14px;
       font-weight: 500;
       color: var(--text);
     }
@@ -396,7 +431,7 @@
       font-family: var(--font-mono);
       font-size: 12px;
       color: var(--accent);
-      font-weight: 500;
+      font-weight: 600;
     }
 
     .algo-list {
@@ -442,10 +477,83 @@
       color: var(--text-muted);
     }
 
-    .slider-input {
-      width: 100%;
-      margin: 4px 0 0;
+    /* Native range slider styled cleanly per modern-web-guidance */
+    input[type="range"].styled-range {
+      --slider-track-size: 6px;
+      --slider-thumb-size: 16px;
+      --slider-track-radius: 999px;
+      --slider-thumb-radius: 50%;
+      --slider-track-color: var(--slider-track);
+      --slider-fill-color: var(--accent);
+      --slider-thumb-color: var(--accent);
+      --slider-direction: to right;
+      --attr-min: 85;
+      --attr-max: 100;
+      --control-value: 90;
+      --slider-progress: calc(progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%);
+
+      appearance: none;
+      inline-size: 100%;
+      block-size: 28px;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
       cursor: pointer;
+    }
+
+    @supports not (opacity: progress(1, 0, 100)) {
+      input[type="range"].styled-range {
+        --slider-progress: calc((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min)) * 100%);
+      }
+    }
+
+    input[type="range"].styled-range::-webkit-slider-runnable-track {
+      block-size: var(--slider-track-size);
+      border: 0;
+      border-radius: var(--slider-track-radius);
+      background: linear-gradient(
+        var(--slider-direction),
+        var(--slider-fill-color) var(--slider-progress),
+        var(--slider-track-color) var(--slider-progress)
+      );
+    }
+
+    input[type="range"].styled-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      inline-size: var(--slider-thumb-size);
+      block-size: var(--slider-thumb-size);
+      margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+      border: 2px solid var(--surface);
+      border-radius: var(--slider-thumb-radius);
+      background: var(--slider-thumb-color);
+    }
+
+    input[type="range"].styled-range::-moz-range-track {
+      block-size: var(--slider-track-size);
+      border: 0;
+      border-radius: var(--slider-track-radius);
+      background: var(--slider-track-color);
+    }
+
+    input[type="range"].styled-range::-moz-range-progress {
+      block-size: var(--slider-track-size);
+      border-radius: var(--slider-track-radius);
+      background: var(--slider-fill-color);
+    }
+
+    input[type="range"].styled-range::-moz-range-thumb {
+      inline-size: var(--slider-thumb-size);
+      block-size: var(--slider-thumb-size);
+      border: 2px solid var(--surface);
+      border-radius: var(--slider-thumb-radius);
+      background: var(--slider-thumb-color);
+    }
+
+    input[type="range"].styled-range:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 4px;
     }
 
     .slider-hint {
@@ -493,7 +601,7 @@
 
     .summary-line strong {
       font-family: var(--font-mono);
-      font-weight: 500;
+      font-weight: 600;
       color: var(--text);
     }
 
@@ -504,6 +612,7 @@
     /* Contact sheet detail pane */
     .window-detail {
       padding: 20px 24px 24px;
+      background: var(--bg);
       display: flex;
       flex-direction: column;
       gap: 16px;
@@ -521,7 +630,8 @@
 
     .group-meta h2 {
       margin: 0;
-      font-size: 15px;
+      font-family: var(--font-serif);
+      font-size: 18px;
       font-weight: 500;
       color: var(--text);
     }
@@ -542,8 +652,9 @@
       background: var(--accent-soft);
       border: 1px solid var(--border);
       color: var(--accent);
-      font-size: 13px;
-      font-weight: 500;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
     }
 
     .photo-grid {
@@ -553,31 +664,41 @@
     }
 
     .photo-card {
-      border-radius: 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
-      background: var(--surface-raised);
+      background: var(--surface);
       padding: 12px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
       transition: border-color 180ms var(--ease), opacity 180ms var(--ease);
     }
 
     .photo-card.is-keeper {
-      border-color: var(--accent);
-      background: var(--surface);
+      border: 2px solid var(--accent);
     }
 
     .photo-card.is-unmatched {
       opacity: 0.52;
     }
 
+    .frame-rail {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
     .thumb-wrap {
       position: relative;
-      border-radius: 8px;
+      border-radius: 6px;
       overflow: hidden;
       aspect-ratio: 4 / 3;
       background: var(--sidebar);
+      border: 1px solid var(--border);
     }
 
     .thumb-wrap img {
@@ -587,7 +708,6 @@
       display: block;
     }
 
-    /* Realistic variants of the same shot */
     .variant-heic img {
       filter: contrast(0.98) saturate(0.96);
     }
@@ -610,17 +730,10 @@
       border-radius: 4px;
     }
 
-    .card-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
     .file-name {
       font-family: var(--font-mono);
       font-size: 12px;
-      font-weight: 500;
+      font-weight: 600;
       color: var(--text);
       overflow: hidden;
       text-overflow: ellipsis;
@@ -630,11 +743,12 @@
     .decision-badge {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
+      gap: 4px;
+      padding: 2px 7px;
       border-radius: 4px;
-      font-size: 12px;
-      font-weight: 500;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
       white-space: nowrap;
     }
 
@@ -649,7 +763,7 @@
     }
 
     .badge-separate {
-      background: var(--surface);
+      background: var(--surface-raised);
       color: var(--text-muted);
       border: 1px solid var(--border);
     }
@@ -671,22 +785,98 @@
       color: var(--text-secondary);
     }
 
+    /* Interactive Split-Wipe Optical Loupe preview */
+    .loupe-panel[hidden] {
+      display: none;
+    }
+
+    .wipe-stage {
+      position: relative;
+      aspect-ratio: 16 / 10;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #100f0e;
+      border: 1px solid var(--border-strong);
+      --wipe-pct: 50%;
+    }
+
+    .wipe-layer {
+      position: absolute;
+      inset: 0;
+    }
+
+    .wipe-layer img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .wipe-candidate img {
+      transform: scale(1.06);
+      filter: blur(0.6px) contrast(0.92) saturate(0.86);
+    }
+
+    .wipe-keeper {
+      clip-path: inset(0 calc(100% - var(--wipe-pct)) 0 0);
+    }
+
+    .wipe-curtain {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: var(--wipe-pct);
+      width: 2px;
+      background: var(--accent);
+      pointer-events: none;
+    }
+
+    .wipe-tag {
+      position: absolute;
+      top: 12px;
+      padding: 4px 8px;
+      border-radius: 4px;
+      background: rgba(16, 15, 14, 0.78);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: #f2eee6;
+      pointer-events: none;
+    }
+
+    .wipe-tag-left { left: 12px; border-left: 3px solid var(--accent-dark); }
+    .wipe-tag-right { right: 12px; border-right: 3px solid #eab308; }
+
+    .wipe-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
     /* Sections */
     .section {
       padding: 72px 0 0;
     }
 
     .section-header {
-      max-width: 620px;
-      margin-bottom: 32px;
+      max-width: 640px;
+      margin-bottom: 28px;
     }
 
     .section-header h2 {
       margin: 0 0 10px;
+      font-family: var(--font-serif);
       font-size: clamp(24px, 3vw, 32px);
       font-weight: 500;
       line-height: 1.18;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.015em;
     }
 
     .section-header p {
@@ -695,9 +885,9 @@
       color: var(--text-secondary);
     }
 
-    /* Comparison table */
+    /* Standalone technical specification table (no competitor comparison) */
     .table-wrap {
-      border-radius: 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
       overflow-x: auto;
@@ -722,32 +912,24 @@
     }
 
     thead th {
-      font-size: 13px;
-      font-weight: 500;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
       color: var(--text-muted);
       background: var(--sidebar);
-    }
-
-    thead th.col-ours {
-      color: var(--accent);
     }
 
     tbody th {
       font-weight: 500;
       color: var(--text);
-      width: 26%;
+      width: 30%;
     }
 
     tbody td {
       color: var(--text-secondary);
-      width: 37%;
     }
 
-    tbody td.col-ours {
-      color: var(--text);
-    }
-
-    /* Three-tier architecture layout (varied 1 + 2 asymmetry) */
+    /* Three-tier architecture layout */
     .tiers-layout {
       display: grid;
       grid-template-columns: 1.15fr 1fr;
@@ -755,7 +937,7 @@
     }
 
     .tier-card {
-      border-radius: 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
       padding: 24px;
@@ -774,13 +956,14 @@
       font-family: var(--font-mono);
       font-size: 12px;
       color: var(--accent);
+      font-weight: 600;
     }
 
     .tier-card h3 {
       margin: 0;
-      font-size: 18px;
+      font-family: var(--font-serif);
+      font-size: 19px;
       font-weight: 500;
-      letter-spacing: -0.01em;
     }
 
     .tier-card p {
@@ -800,10 +983,11 @@
     }
 
     .tier-list code,
-    p code {
+    p code,
+    td code {
       font-family: var(--font-mono);
       font-size: 12.5px;
-      padding: 2px 6px;
+      padding: 1px 5px;
       border-radius: 4px;
       background: var(--surface-raised);
       color: var(--text);
@@ -821,14 +1005,14 @@
       list-style: none;
       margin: 0;
       padding: 0;
-      border-radius: 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
     }
 
     .rule-list li {
       display: grid;
-      grid-template-columns: 32px 1fr;
+      grid-template-columns: 36px 1fr;
       gap: 12px;
       padding: 16px 20px;
       border-bottom: 1px solid var(--border);
@@ -841,6 +1025,7 @@
     .rule-num {
       font-family: var(--font-mono);
       font-size: 13px;
+      font-weight: 600;
       color: var(--accent);
       padding-top: 2px;
     }
@@ -848,7 +1033,7 @@
     .rule-body strong {
       display: block;
       font-size: 14px;
-      font-weight: 500;
+      font-weight: 600;
       color: var(--text);
       margin-bottom: 2px;
     }
@@ -859,7 +1044,7 @@
     }
 
     .install-panel {
-      border-radius: 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
       padding: 24px;
@@ -870,7 +1055,8 @@
 
     .install-panel h3 {
       margin: 0;
-      font-size: 18px;
+      font-family: var(--font-serif);
+      font-size: 19px;
       font-weight: 500;
     }
 
@@ -893,13 +1079,13 @@
       font-family: var(--font-mono);
       font-size: 12px;
       line-height: 1.55;
-      color: var(--text-secondary);
+      color: var(--text);
       overflow-x: auto;
     }
 
     /* FAQ Accordion */
     .faq-list {
-      border-radius: 12px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
     }
@@ -1048,12 +1234,14 @@
       .install-panel,
       .faq-list,
       .btn-primary,
-      .btn-secondary {
+      .btn-secondary,
+      .view-tab {
         border: 1px solid CanvasText;
       }
 
       .photo-card.is-keeper,
-      .algo-btn[aria-pressed="true"] {
+      .algo-btn[aria-pressed="true"],
+      .view-tab[aria-pressed="true"] {
         outline: 2px solid Highlight;
       }
     }
@@ -1107,23 +1295,23 @@
         <span>apple-photos-dedupe</span>
       </a>
       <nav class="topnav" aria-label="Primary">
-        <a href="#comparison">Advantages</a>
-        <a href="#pipeline">How it scans</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#pipeline">Architecture</a>
         <a href="#keep-rules">Keep rules</a>
         <a href="#faq">FAQ</a>
-        <a class="nav-download" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.5.dmg">Download</a>
+        <a class="nav-download" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.1.0.dmg">Download</a>
       </nav>
     </header>
 
     <main>
       <section class="hero" aria-labelledby="hero-heading">
         <div class="hero-copy">
-          <h1 id="hero-heading">Find every duplicate in Apple Photos and keep the sharpest copy</h1>
+          <h1 id="hero-heading">Archival contact sheets for every duplicate in Apple Photos</h1>
           <p class="hero-subhead">
-            Scans RAW, HEIC, Live Photos, and videos locally on your Mac. Picks one keeper per group using clear rules and stages the rest into a Review Duplicates album so nothing is deleted behind your back.
+            Scans hundreds of thousands of RAW, HEIC, Live Photos, and videos locally on your Mac. Inspect proofs on a vintage light-table with a 4-mode optical loupe, export self-contained HTML contact sheets, and stage redundant copies into a Review Duplicates album.
           </p>
           <div class="hero-actions">
-            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.5.dmg">
+            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.1.0.dmg">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                 <polyline points="7 10 12 15 17 10"/>
@@ -1135,23 +1323,26 @@
               <span>View on GitHub</span>
             </a>
           </div>
-          <p class="hero-meta tabular">v1.0.5 &middot; macOS 15+ &middot; Universal (Apple Silicon &amp; Intel) &middot; Signed &amp; Apple-notarized DMG</p>
+          <p class="hero-meta tabular">v1.1.0 &middot; macOS 15+ &middot; Universal (Apple Silicon &amp; Intel) &middot; Signed &amp; Apple-notarized DMG</p>
         </div>
 
-        <!-- Interactive preview of the actual duplicate grouping & KeepPolicy engine -->
-        <div class="app-window" role="region" aria-label="Interactive duplicate threshold preview">
+        <!-- Interactive vintage contact-sheet & split-wipe optical loupe preview -->
+        <div class="app-window" role="region" aria-label="Interactive archival contact-sheet preview">
           <div class="window-bar">
             <div class="traffic-lights" aria-hidden="true">
               <span></span><span></span><span></span>
             </div>
-            <span class="window-title">apple-photos-dedupe &mdash; Cascade Lake Group</span>
-            <span class="window-status tabular" id="preview-status">3 staged &middot; 1 keeper</span>
+            <span class="window-title">apple-photos-dedupe &mdash; Sheet #014</span>
+            <div class="view-tabs" role="group" aria-label="Inspection view">
+              <button type="button" class="view-tab" data-view="sheet" aria-pressed="true">Contact Sheet</button>
+              <button type="button" class="view-tab" data-view="loupe" aria-pressed="false">Split Wipe</button>
+            </div>
           </div>
 
           <div class="window-body">
             <aside class="window-sidebar" aria-label="Scan controls">
               <div class="control-group">
-                <span class="control-label">Algorithm</span>
+                <span class="control-label">Engine</span>
                 <div class="algo-list" role="group" aria-label="Perceptual algorithm">
                   <button type="button" class="algo-btn" data-algo="phash" aria-pressed="true">
                     <span>pHash (DCT)</span>
@@ -1174,16 +1365,16 @@
 
               <div class="control-group">
                 <div class="control-label-row">
-                  <label class="control-label" for="similarity-slider">Similarity threshold</label>
+                  <label class="control-label" for="similarity-slider">Similarity</label>
                   <output class="control-value tabular" id="similarity-output" for="similarity-slider">90%</output>
                 </div>
-                <input class="slider-input" type="range" id="similarity-slider" min="85" max="100" step="1" value="90">
-                <p class="slider-hint" id="algo-hint">2D-DCT via Accelerate vDSP catches HEIC/JPEG re-exports and resizes.</p>
+                <input class="styled-range" type="range" id="similarity-slider" min="85" max="100" step="1" value="90" aria-valuetext="90 percent">
+                <p class="slider-hint" id="algo-hint">Truncated 2D-DCT via Accelerate vDSP catches HEIC/JPEG re-exports and resizes.</p>
               </div>
 
               <label class="check-row">
                 <input type="checkbox" id="match-rotations" checked>
-                <span>Match 90&deg;/180&deg;/270&deg; rotations</span>
+                <span>Match 90&deg;/180&deg;/270&deg;</span>
               </label>
 
               <div class="sidebar-summary tabular">
@@ -1196,7 +1387,7 @@
                   <strong id="summary-count">3 copies</strong>
                 </div>
                 <div class="summary-line reclaim">
-                  <span>Reclaimable space</span>
+                  <span>Reclaimable</span>
                   <strong id="summary-bytes">6.1 MB</strong>
                 </div>
               </div>
@@ -1205,21 +1396,20 @@
             <div class="window-detail">
               <div class="detail-header">
                 <div class="group-meta">
-                  <h2>Group #14 &middot; North Cascades Sunrise</h2>
-                  <p id="group-caption">Try dragging the similarity slider or switching algorithms to see how cached hashes re-cluster immediately.</p>
+                  <h2>Sheet #014 &middot; North Cascades Sunrise</h2>
+                  <p id="group-caption">Adjust similarity or switch to Split Wipe to inspect the keeper against compressed exports.</p>
                 </div>
                 <div class="album-pill">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="3" width="18" height="18" rx="2"/>
-                    <circle cx="8.5" cy="8.5" r="1.5"/>
-                    <polyline points="21 15 16 10 5 21"/>
-                  </svg>
-                  <span class="tabular" id="stage-pill-text">Stage 3 to &ldquo;Review Duplicates&rdquo;</span>
+                  <span class="tabular" id="stage-pill-text">STAGE 3 &rarr; REVIEW DUPLICATES</span>
                 </div>
               </div>
 
-              <div class="photo-grid">
+              <div class="photo-grid" id="sheet-panel">
                 <article class="photo-card is-keeper">
+                  <div class="frame-rail tabular">
+                    <span>FRAME 01</span>
+                    <span class="decision-badge badge-keep">&check; KEEP</span>
+                  </div>
                   <div class="thumb-wrap">
                     <img
                       src="assets/sample-lake-1x.jpg"
@@ -1229,23 +1419,19 @@
                       height="360"
                       fetchpriority="high">
                   </div>
-                  <div class="card-top">
-                    <span class="file-name">IMG_4812.DNG</span>
-                    <span class="decision-badge badge-keep">
-                      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <polyline points="20 6 9 17 4 12"/>
-                      </svg>
-                      Keep
-                    </span>
-                  </div>
+                  <span class="file-name">IMG_4812.DNG</span>
                   <div class="exif-row tabular">
                     <span>8064 &times; 6048 (48 MP)</span>
-                    <span>42.6 MB &middot; Favorite &middot; GPS</span>
+                    <span>42.6 MB &middot; Fav &middot; GPS</span>
                   </div>
-                  <p class="reason-line">Elected keeper: Favorite lock + lossless ProRAW + highest pixel count.</p>
+                  <p class="reason-line">Locked Favorite + lossless ProRAW + full sensor resolution.</p>
                 </article>
 
                 <article class="photo-card" data-candidate="heic">
+                  <div class="frame-rail tabular">
+                    <span>FRAME 02</span>
+                    <span class="decision-badge badge-stage" data-badge>STAGE</span>
+                  </div>
                   <div class="thumb-wrap variant-heic">
                     <img
                       src="assets/sample-lake-1x.jpg"
@@ -1254,18 +1440,19 @@
                       width="480"
                       height="360">
                   </div>
-                  <div class="card-top">
-                    <span class="file-name">IMG_4812_export.HEIC</span>
-                    <span class="decision-badge badge-stage" data-badge>Stage &rarr; Review</span>
-                  </div>
+                  <span class="file-name">IMG_4812_export.HEIC</span>
                   <div class="exif-row tabular">
                     <span>4032 &times; 3024 (12 MP)</span>
-                    <span data-score>2.4 MB &middot; 98% match</span>
+                    <span data-score>2.4 MB &middot; 98%</span>
                   </div>
-                  <p class="reason-line" data-reason>Recompressed AirDrop copy at 25% of original resolution.</p>
+                  <p class="reason-line" data-reason>Higher format fidelity (RAW over HEIC).</p>
                 </article>
 
                 <article class="photo-card" data-candidate="cropped">
+                  <div class="frame-rail tabular">
+                    <span>FRAME 03</span>
+                    <span class="decision-badge badge-stage" data-badge>STAGE</span>
+                  </div>
                   <div class="thumb-wrap variant-cropped">
                     <img
                       src="assets/sample-lake-1x.jpg"
@@ -1274,18 +1461,19 @@
                       width="480"
                       height="360">
                   </div>
-                  <div class="card-top">
-                    <span class="file-name">IMG_4812_messages.JPG</span>
-                    <span class="decision-badge badge-stage" data-badge>Stage &rarr; Review</span>
-                  </div>
+                  <span class="file-name">IMG_4812_messages.JPG</span>
                   <div class="exif-row tabular">
                     <span>2048 &times; 1536 (3.1 MP)</span>
-                    <span data-score>1.9 MB &middot; 93% match</span>
+                    <span data-score>1.9 MB &middot; 93%</span>
                   </div>
-                  <p class="reason-line" data-reason>Saved from Messages with stripped GPS metadata and edge trim.</p>
+                  <p class="reason-line" data-reason>Higher resolution (48 MP over 3.1 MP) + retains GPS.</p>
                 </article>
 
                 <article class="photo-card" data-candidate="rotated">
+                  <div class="frame-rail tabular">
+                    <span>FRAME 04</span>
+                    <span class="decision-badge badge-stage" data-badge>STAGE</span>
+                  </div>
                   <div class="thumb-wrap variant-rotated">
                     <img
                       src="assets/sample-lake-1x.jpg"
@@ -1294,62 +1482,72 @@
                       width="480"
                       height="360">
                   </div>
-                  <div class="card-top">
-                    <span class="file-name">IMG_4812_rotated.JPG</span>
-                    <span class="decision-badge badge-stage" data-badge>Stage &rarr; Review</span>
-                  </div>
+                  <span class="file-name">IMG_4812_rotated.JPG</span>
                   <div class="exif-row tabular">
                     <span>3024 &times; 4032 (12 MP)</span>
-                    <span data-score>1.8 MB &middot; 91% match</span>
+                    <span data-score>1.8 MB &middot; 91%</span>
                   </div>
-                  <p class="reason-line" data-reason>90&deg; rotated copy with missing EXIF orientation tag.</p>
+                  <p class="reason-line" data-reason>90&deg; rotated copy matched via dihedral C4 hashing.</p>
                 </article>
+              </div>
+
+              <div class="loupe-panel" id="loupe-panel" hidden>
+                <div class="wipe-stage" id="wipe-stage">
+                  <div class="wipe-layer wipe-candidate">
+                    <img src="assets/sample-lake-2x.jpg" alt="Compressed candidate copy" width="960" height="600">
+                  </div>
+                  <div class="wipe-layer wipe-keeper">
+                    <img src="assets/sample-lake-2x.jpg" alt="Original ProRAW keeper" width="960" height="600">
+                  </div>
+                  <div class="wipe-curtain" aria-hidden="true"></div>
+                  <span class="wipe-tag wipe-tag-left">KEEPER &middot; IMG_4812.DNG (48 MP)</span>
+                  <span class="wipe-tag wipe-tag-right">CANDIDATE &middot; IMG_4812_messages.JPG (3.1 MP)</span>
+                </div>
+                <div class="wipe-bar">
+                  <label for="wipe-slider">Split curtain</label>
+                  <input class="styled-range" type="range" id="wipe-slider" min="5" max="95" step="1" value="50" aria-valuetext="50 percent">
+                  <output class="tabular" id="wipe-output" for="wipe-slider">50%</output>
+                </div>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <section class="section" id="comparison" aria-labelledby="comparison-heading">
+      <section class="section" id="capabilities" aria-labelledby="capabilities-heading">
         <div class="section-header">
-          <h2 id="comparison-heading">Advantages over Apple Photos duplicate detection</h2>
-          <p>Apple&rsquo;s built-in Duplicates view runs on a fixed background schedule with no threshold slider and opaque merge choices.</p>
+          <h2 id="capabilities-heading">Technical capabilities</h2>
+          <p>Engineered for large archival libraries with verifiable math, offline audit exports, and deterministic keeper selection.</p>
         </div>
 
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th scope="col">Capability</th>
-                <th scope="col">Built-in Duplicates album</th>
-                <th scope="col" class="col-ours">apple-photos-dedupe</th>
+                <th scope="col">Subsystem</th>
+                <th scope="col">Technical implementation</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <th scope="row">On-demand scan &amp; threshold</th>
-                <td>Background-only indexing with fixed internal cutoffs</td>
-                <td class="col-ours">Scan immediately and adjust similarity live from <span class="tabular">85%</span> to <span class="tabular">100%</span></td>
+                <th scope="row">Live threshold clustering</th>
+                <td>Scans on demand and re-clusters cached signatures off the main thread from <span class="tabular">85%</span> to <span class="tabular">100%</span> in under half a second at <span class="tabular">400,000</span> items via exact Pigeonhole Multi-Index Hashing.</td>
               </tr>
               <tr>
-                <th scope="row">Rotated, resized &amp; cropped saves</th>
-                <td>Frequently misses <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span> rotations and chat re-saves</td>
-                <td class="col-ours">Symmetric <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span>/<span class="tabular">270&deg;</span> rotation matching across <code>pHash</code>, <code>dHash</code>, <code>wHash</code>, <code>Apple Vision</code>, and videos</td>
+                <th scope="row">Optical Loupe inspection</th>
+                <td>Four synchronized modes: <strong>Side-by-Side</strong> (<span class="tabular">1&times;&ndash;6&times;</span> zoom and pan), interactive <strong>Split Wipe</strong> curtain, darkroom <strong>Blink Comparator</strong> (<code>B</code>), and <strong>4&times; Pixel Difference Map</strong> (<code>D</code>).</td>
               </tr>
               <tr>
-                <th scope="row">Corrupt decode guard</th>
-                <td>Can merge onto a truncated file if its metadata looks newer</td>
-                <td class="col-ours">Decodes primary image data via ImageIO; unreadable or corrupt files can never be elected keeper</td>
+                <th scope="row">Archival audit exports</th>
+                <td>Exports self-contained offline <strong>HTML Contact Sheets</strong> with embedded JPEG proofs and keep-rule rationales, plus formula-safe RFC-4180 <strong>CSV</strong> and pretty-printed <strong>JSON</strong> reports.</td>
               </tr>
               <tr>
-                <th scope="row">Keep-rule control</th>
-                <td>Single &ldquo;Merge&rdquo; action with hidden tie-breakers</td>
-                <td class="col-ours">Explicit ranking across Favorites, RAW fidelity, megapixels, GPS, and capture date, plus per-photo Skip</td>
+                <th scope="row">Rotation and crop recall</th>
+                <td>Symmetric <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span>/<span class="tabular">270&deg;</span> dihedral matching across <code>pHash</code>, <code>dHash</code>, <code>wHash</code>, <code>Apple Vision</code> feature prints, and multi-keyframe video signatures.</td>
               </tr>
               <tr>
-                <th scope="row">Destructive risk</th>
-                <td>Merging moves non-keepers straight to Recently Deleted</td>
-                <td class="col-ours">Non-destructive staging into a <strong>Review Duplicates</strong> album inside Apple Photos</td>
+                <th scope="row">Decode guard &amp; safe staging</th>
+                <td>Verifies primary image readability so truncated files can never displace intact originals, and stages redundant copies non-destructively into a <strong>Review Duplicates</strong> album inside Apple Photos.</td>
               </tr>
             </tbody>
           </table>
@@ -1358,33 +1556,33 @@
 
       <section class="section" id="pipeline" aria-labelledby="pipeline-heading">
         <div class="section-header">
-          <h2 id="pipeline-heading">Three-tier local scan pipeline</h2>
-          <p>Every asset stays on your Mac. A persistent SQLite WAL cache indexes <code>PHAsset.localIdentifier</code> and <code>modificationDate</code> so repeat scans only hash new or edited items.</p>
+          <h2 id="pipeline-heading">Three-tier local scan architecture</h2>
+          <p>All decoding, hashing, and clustering run locally inside the macOS App Sandbox. A persistent SQLite WAL cache with zero-copy binary <code>APD1</code> signatures makes repeat scans finish in seconds.</p>
         </div>
 
         <div class="tiers-layout">
           <article class="tier-card">
             <span class="tier-step tabular">Tier 2 &middot; Perceptual images &amp; Vision</span>
-            <h3>Catches recompressed exports without burst chaining</h3>
-            <p>Normalizes EXIF orientation on <span class="tabular">256 &times; 256</span> thumbnails (<span class="tabular">512 &times; 512</span> for Apple Vision), separates uncached iCloud items from corrupt files, and indexes signatures in parallel Pigeonhole Multi-Index Hashing (MIH) tables with star-pivot burst protection so moving the similarity slider re-clusters hundreds of thousands of cached hashes off the main thread in under a second.</p>
+            <h3>Zero-allocation hashing with exact MIH pruning</h3>
+            <p>Reads pre-baked EXIF and PhotoKit thumbnail strips, computes all three spatial encoders inside a <span class="tabular">19.4 KB</span> stack-allocated scratch slab packed into inline <code>SIMD4&lt;UInt64&gt;</code> registers, and clusters via parallel CSR Multi-Index Hashing with Norouzi&ndash;Punjani&ndash;Fleet exact table pruning and star-pivot burst protection.</p>
             <ul class="tier-list">
-              <li><code>pHash</code> (<span class="tabular">64</span>-bit 2D-DCT over pure AC frequencies via Accelerate <code>vDSP</code>) for HEIC-to-JPEG recompression and downscales.</li>
-              <li><code>dHash</code> luminance gradients and <code>wHash</code> multiresolution 2D Haar wavelets.</li>
-              <li>Four-orientation <code>VNGenerateImageFeaturePrintRequest</code> cosine similarity for cropped, bordered, or <span class="tabular">90&deg;</span>/<span class="tabular">180&deg;</span>/<span class="tabular">270&deg;</span> rotated copies.</li>
+              <li><code>pHash</code> (truncated <span class="tabular">8 &times; 9</span> 2D-DCT over <span class="tabular">64</span> AC terms via Accelerate <code>vDSP</code>, plus solid-frame luminance quantization).</li>
+              <li><code>dHash</code> precomputed fractional gradients and <code>wHash</code> fused two-level 2D Haar wavelets.</li>
+              <li>Four-orientation <code>VNGenerateImageFeaturePrintRequest</code> embeddings indexed with a static <span class="tabular">72 &times; 64</span> Rademacher LSH table.</li>
             </ul>
           </article>
 
           <div class="tier-stack">
             <article class="tier-card">
               <span class="tier-step tabular">Tier 1 &middot; Byte-exact verification</span>
-              <h3>4 KB head/tail folder slices &amp; streaming SHA-256</h3>
-              <p>Local folders filter by byte count and <span class="tabular">4 KB</span> head/tail slices before streaming CryptoKit <code>SHA-256</code>; Apple Photos streams public <code>PHAssetResource</code> bytes on candidate clusters to confirm exact matches.</p>
+              <h3>Parallel 4 KB slices &amp; streaming SHA-256</h3>
+              <p>Local folders bucket by byte size and hash parallel <span class="tabular">4 KB</span> head/tail slices before streaming CryptoKit <code>SHA-256</code>; Apple Photos defers <code>PHAssetResource</code> XPC calls strictly to matched duplicate clusters.</p>
             </article>
 
             <article class="tier-card">
               <span class="tier-step tabular">Tier 3 &middot; Videos &amp; Live Photos</span>
-              <h3>Hardware keyframe sampling via VideoToolbox</h3>
-              <p>Pre-filters clips by duration tolerance, samples keyframes at <span class="tabular">15%</span>, <span class="tabular">50%</span>, and <span class="tabular">85%</span> through <code>AVAssetImageGenerator</code> with <span class="tabular">90&deg;</span> rotation matching, and preserves paired Live Photos over flattened stills.</p>
+              <h3>Hardware keyframes &amp; star-pivot medoids</h3>
+              <p>Duration-sorted sliding windows match unboxed video register signatures sampled at <span class="tabular">15%</span>, <span class="tabular">50%</span>, and <span class="tabular">85%</span> via <code>VideoToolbox</code> with whole-clip <span class="tabular">90&deg;</span> rotation alignment.</p>
             </article>
           </div>
         </div>
@@ -1392,8 +1590,8 @@
 
       <section class="section" id="keep-rules" aria-labelledby="rules-heading">
         <div class="section-header">
-          <h2 id="rules-heading">Deterministic keep rules, zero guesswork</h2>
-          <p>At least one intact, uncorrupted photo in every group always remains untouched. Ties break in a fixed, inspectable order.</p>
+          <h2 id="rules-heading">Deterministic keep rules, auditable decisions</h2>
+          <p>At least one intact, readable original in every contact sheet stays locked as keeper. Every candidate displays the exact rule that ranked the keeper ahead of it.</p>
         </div>
 
         <div class="rules-split">
@@ -1402,41 +1600,41 @@
               <span class="rule-num tabular">01</span>
               <div class="rule-body">
                 <strong>Protected locks</strong>
-                <span>Favorites (<code>asset.isFavorite</code>) and photos in user-protected albums stay locked and are never staged as duplicates.</span>
+                <span>Favorites (<code>asset.isFavorite</code>) and photos in user-designated Protected Albums stay locked and are never staged.</span>
               </div>
             </li>
             <li>
               <span class="rule-num tabular">02</span>
               <div class="rule-body">
-                <strong>Intact decode &amp; format fidelity</strong>
-                <span>Verified decode health first, then ProRAW / RAW+JPEG &gt; lossless PNG &gt; HEIC &gt; lossy JPEG, and Live Photos over flattened stills.</span>
+                <strong>Decode health &amp; format fidelity</strong>
+                <span>Verified readable media first, then ProRAW / RAW &gt; lossless PNG / TIFF &gt; HEIC / AVIF &gt; lossy JPEG, and Live Photos ahead of flattened stills.</span>
               </div>
             </li>
             <li>
               <span class="rule-num tabular">03</span>
               <div class="rule-body">
                 <strong>Pixel dimensions &amp; bitrate</strong>
-                <span>Full sensor resolution (<code>pixelWidth &times; pixelHeight</code>) wins over downscaled messaging or web exports, followed by resource byte size.</span>
+                <span>Full sensor resolution (<code>pixelWidth &times; pixelHeight</code>) beats downscaled messaging or web exports, followed by file byte size.</span>
               </div>
             </li>
             <li>
               <span class="rule-num tabular">04</span>
               <div class="rule-body">
                 <strong>GPS &amp; capture timestamp</strong>
-                <span>Prefers copies that retain GPS location and EXIF <code>creationDate</code>, defaulting to the earliest original capture timestamp.</span>
+                <span>Prefers copies retaining GPS coordinates and EXIF <code>creationDate</code>, ordered strictly by earliest (default) or newest capture.</span>
               </div>
             </li>
           </ol>
 
           <aside class="install-panel" aria-labelledby="install-heading">
-            <h3 id="install-heading">Install in 30 seconds</h3>
+            <h3 id="install-heading">Install on macOS</h3>
             <ol class="install-steps">
-              <li>Download the notarized disk image below and drag <strong>apple-photos-dedupe</strong> into <strong>Applications</strong>.</li>
-              <li>Open the app and grant Apple Photos access when macOS prompts.</li>
-              <li>Run a scan, inspect keepers side by side, and click <strong>Stage to Review Duplicates</strong>.</li>
+              <li>Install via Homebrew below, or download the notarized disk image and drag <strong>apple-photos-dedupe</strong> into <strong>Applications</strong>.</li>
+              <li>Open the app and allow Apple Photos access when macOS prompts.</li>
+              <li>Inspect contact sheets, export an offline HTML proof if desired, and click <strong>Stage to Review Duplicates</strong>.</li>
             </ol>
-            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.0.5.dmg">
-              <span>Download apple-photos-dedupe 1.0.5</span>
+            <a class="btn-primary" href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest/download/apple-photos-dedupe-1.1.0.dmg">
+              <span>Download apple-photos-dedupe 1.1.0</span>
             </a>
             <pre class="code-block" role="region" aria-label="Install with Homebrew" tabindex="0"><code>brew install --cask cwmoriarty/tap/apple-photos-dedupe</code></pre>
           </aside>
@@ -1451,15 +1649,15 @@
         <div class="faq-list">
           <details name="faq" open>
             <summary>Does apple-photos-dedupe delete anything automatically?</summary>
-            <p>No. Staging creates or updates a standard top-level album named <strong>Review Duplicates</strong> inside Apple Photos using PhotoKit and adds only the non-keeper candidates. You review that album inside Apple Photos and delete whenever you are ready.</p>
+            <p>No. Staging creates or updates a standard top-level album named <strong>Review Duplicates</strong> inside Apple Photos using PhotoKit and adds only non-keeper candidates. You inspect that album inside Apple Photos and delete whenever you are ready.</p>
           </details>
           <details name="faq">
             <summary>Does any photo data leave my Mac?</summary>
-            <p>Never to us or any third party. apple-photos-dedupe runs inside the macOS App Sandbox with zero network client or server entitlements and zero analytics SDKs. If you turn on <strong>Allow iCloud downloads</strong>, macOS PhotoKit (<code>photolibraryd</code>) may download your own iCloud Photos originals from Apple during a scan.</p>
+            <p>Never to us or any third party. apple-photos-dedupe runs inside the macOS App Sandbox with zero network client or server entitlements and zero analytics SDKs. If you turn on <strong>iCloud downloads</strong>, macOS PhotoKit (<code>photolibraryd</code>) may download your own iCloud Photos originals from Apple during a scan.</p>
           </details>
           <details name="faq">
             <summary>What happens if I use iCloud Photos with Optimize Mac Storage?</summary>
-            <p>By default, <strong>Allow iCloud downloads</strong> is off: apple-photos-dedupe scans only local assets already on disk and cleanly skips iCloud-only items without marking them corrupt. Turn it on whenever you want PhotoKit to fetch iCloud originals.</p>
+            <p>By default, <strong>iCloud downloads</strong> is off: apple-photos-dedupe hashes local assets and synced previews without downloading full-size cloud originals and cleanly skips uncached items without marking them corrupt.</p>
           </details>
           <details name="faq">
             <summary>What happens if I run Stage twice?</summary>
@@ -1470,7 +1668,7 @@
     </main>
 
     <footer class="site-footer">
-      <span>apple-photos-dedupe &mdash; Native PhotoKit duplicate finder for macOS</span>
+      <span>apple-photos-dedupe &mdash; Native PhotoKit duplicate light-table for macOS</span>
       <nav class="footer-links" aria-label="Footer">
         <a href="privacy.html">Privacy Policy</a>
         <a href="https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest">Releases</a>
@@ -1489,19 +1687,19 @@
     (() => {
       const algos = {
         phash: {
-          hint: "2D-DCT via Accelerate vDSP catches HEIC/JPEG re-exports and resizes.",
+          hint: "Truncated 2D-DCT via Accelerate vDSP catches HEIC/JPEG re-exports and resizes.",
           scores: { heic: 98, cropped: 93, rotated: 91 },
           unrotatedScore: 54,
           bytes: { heic: 2.4, cropped: 1.9, rotated: 1.8 }
         },
         dhash: {
-          hint: "Luminance gradient hash scans fast across burst shots and format conversions.",
+          hint: "Precomputed gradient hash scans fast across burst shots and format conversions.",
           scores: { heic: 99, cropped: 90, rotated: 90 },
           unrotatedScore: 51,
           bytes: { heic: 2.4, cropped: 1.9, rotated: 1.8 }
         },
         whash: {
-          hint: "Multiresolution 2D Haar wavelet balances structure and local contrast.",
+          hint: "Fused two-level 2D Haar wavelet balances structure and local contrast.",
           scores: { heic: 98, cropped: 94, rotated: 92 },
           unrotatedScore: 55,
           bytes: { heic: 2.4, cropped: 1.9, rotated: 1.8 }
@@ -1519,14 +1717,28 @@
       const rotationToggle = document.getElementById("match-rotations");
       const output = document.getElementById("similarity-output");
       const hintEl = document.getElementById("algo-hint");
-      const statusEl = document.getElementById("preview-status");
       const pillEl = document.getElementById("stage-pill-text");
       const summaryCountEl = document.getElementById("summary-count");
       const summaryBytesEl = document.getElementById("summary-bytes");
       const algoButtons = document.querySelectorAll(".algo-btn");
       const cards = document.querySelectorAll(".photo-card[data-candidate]");
 
+      const viewTabs = document.querySelectorAll(".view-tab");
+      const sheetPanel = document.getElementById("sheet-panel");
+      const loupePanel = document.getElementById("loupe-panel");
+      const wipeSlider = document.getElementById("wipe-slider");
+      const wipeStage = document.getElementById("wipe-stage");
+      const wipeOutput = document.getElementById("wipe-output");
+
+      const syncRangeCSS = (input) => {
+        input.style.setProperty("--attr-min", input.min || "0");
+        input.style.setProperty("--attr-max", input.max || "100");
+        input.style.setProperty("--control-value", input.value);
+        input.setAttribute("aria-valuetext", `${input.value} percent`);
+      };
+
       const render = () => {
+        syncRangeCSS(slider);
         const threshold = Number(slider.value);
         const includeRotations = rotationToggle.checked;
         output.textContent = `${threshold}%`;
@@ -1544,26 +1756,32 @@
           const badge = card.querySelector("[data-badge]");
           const scoreSpan = card.querySelector("[data-score]");
 
-          scoreSpan.textContent = `${mb.toFixed(1)} MB \u00b7 ${score}% match`;
+          scoreSpan.textContent = `${mb.toFixed(1)} MB \u00b7 ${score}%`;
 
           if (matched) {
             stagedCount += 1;
             stagedMB += mb;
             card.classList.remove("is-unmatched");
             badge.className = "decision-badge badge-stage";
-            badge.textContent = "Stage \u2192 Review";
+            badge.textContent = "STAGE";
           } else {
             card.classList.add("is-unmatched");
             badge.className = "decision-badge badge-separate";
-            badge.textContent = "Below cutoff";
+            badge.textContent = "BELOW CUTOFF";
           }
         });
 
         const copyWord = stagedCount === 1 ? "copy" : "copies";
-        statusEl.textContent = `${stagedCount} staged \u00b7 1 keeper`;
-        pillEl.textContent = `Stage ${stagedCount} to \u201cReview Duplicates\u201d`;
+        pillEl.textContent = `STAGE ${stagedCount} \u2192 REVIEW DUPLICATES`;
         summaryCountEl.textContent = `${stagedCount} ${copyWord}`;
         summaryBytesEl.textContent = `${stagedMB.toFixed(1)} MB`;
+      };
+
+      const renderWipe = () => {
+        syncRangeCSS(wipeSlider);
+        const pct = `${wipeSlider.value}%`;
+        wipeStage.style.setProperty("--wipe-pct", pct);
+        wipeOutput.textContent = pct;
       };
 
       algoButtons.forEach((btn) => {
@@ -1574,9 +1792,20 @@
         });
       });
 
+      viewTabs.forEach((tab) => {
+        tab.addEventListener("click", () => {
+          const isLoupe = tab.dataset.view === "loupe";
+          viewTabs.forEach((t) => t.setAttribute("aria-pressed", String(t === tab)));
+          sheetPanel.hidden = isLoupe;
+          loupePanel.hidden = !isLoupe;
+        });
+      });
+
       slider.addEventListener("input", render);
       rotationToggle.addEventListener("change", render);
+      wipeSlider.addEventListener("input", renderWipe);
       render();
+      renderWipe();
     })();
   </script>
 </body>

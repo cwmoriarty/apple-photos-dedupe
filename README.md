@@ -19,9 +19,9 @@ brew install --cask cwmoriarty/tap/apple-photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`apple-photos-dedupe-1.0.5.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+1. Download **`apple-photos-dedupe-1.1.0.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
 2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
-3. Inspect duplicate groups side by side (adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for **Loupe Compare**, `K` or `⌘K` to **Skip** any photo you want to keep too, `S` or `⌘↩` to **Stage**, `[` / `]` to step between groups, or `⌘E` / `⇧⌘E` to export a JSON or CSV dry-run report), then click **Stage to Album**.
+3. Inspect archival contact sheets side by side (filtering by **All / Exact / Visual / Video / Unstaged**, adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for the 4-mode **Optical Loupe** with **Side-by-Side**, **Split Wipe**, **Blink (`B`)**, and **4× Pixel Diff (`D`)**, `K` or `⌘K` to **Skip**, `S` or `⌘↩` to **Stage**, `[` / `]` to step sheets, or `⌥⌘E` / `⌘E` / `⇧⌘E` to export an offline **HTML Contact Sheet**, JSON, or CSV audit report), then click **Stage to Album**.
 4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
@@ -46,7 +46,7 @@ To catch duplicates across lossy codecs (`RAW` $\to$ `HEIC` $\to$ `JPEG`), downs
 
 #### Preprocessing and $C_4$ Dihedral Grids
 
-Each file is decoded via `ImageIO` (`kCGImageSourceCreateThumbnailFromImageAlways`) or PhotoKit (`.highQualityFormat`, `.fast` resize) to a bounded `256 × 256` bitmap (`512 × 512` when computing `Apple Vision` prints) with EXIF orientation transforms applied (swapping width and height for EXIF orientations `5..8`). The image is resampled onto a `32 × 32` grayscale luminance matrix $G^{(0)} \in \mathbb{R}^{32 \times 32}$ in a cached calibrated grayscale space, and the three `90°` rotations $G^{(90)}, G^{(180)}, G^{(270)}$ are generated directly in memory by index permutation:
+Each file is decoded via `ImageIO` (reading embedded EXIF thumbnails via `kCGImageSourceCreateThumbnailFromImageIfAbsent` when `>= 48 px`, falling back to `kCGImageSourceCreateThumbnailFromImageAlways` at `128 px` for spatial hashes or `512 px` for `Apple Vision`) or PhotoKit's `PHCachingImageManager` (prefetching `96 × 96` `.fastFormat` memory-mapped thumbnail strips for spatial hashes and deferring `PHAssetResource` XPC metadata round-trips strictly to matched duplicate clusters). The image is resampled onto a `32 × 32` grayscale luminance matrix $G^{(0)} \in \mathbb{R}^{32 \times 32}$ inside a single `19.4 KB` stack-allocated scratch slab (zero heap array allocations per photo), and the three `90°` rotations $G^{(90)}, G^{(180)}, G^{(270)}$ are generated in place before packing all three encoders into inline `SIMD4<UInt64>` registers:
 
 $$G^{(90)}_{c, \, 31 - r} = G^{(0)}_{r, c}, \qquad G^{(180)}_{31 - r, \, 31 - c} = G^{(0)}_{r, c}, \qquad G^{(270)}_{31 - c, \, r} = G^{(0)}_{r, c}$$
 
@@ -101,9 +101,9 @@ Next, `apple-photos-dedupe` partitions each `64`-bit hash into $m$ disjoint bit 
 $$k = \left\lfloor \frac{r}{m} \right\rfloor \text{ bits}$$
 
 - For $r \le 3$ ($95\%\text{–}100\%$): $k = 0$ (`4` direct array lookups per hash).
-- For $4 \le r \le 7$ ($89\%\text{–}94\%$): $k = 1$ (`1 + 16 = 17` direct array lookups per block $\times 4$ blocks).
+- For $4 \le r \le 7$ ($89\%\text{–}94\%$): $k = 1$. After probing all $m$ tables at `0` errors, the **Norouzi–Punjani–Fleet exact substring lemma** bounds the final `1`-error pass to only $q = r - m k + 1$ tables (`1` table at `94%` / $r = 4$ — `75%` fewer Pass-1 probes; `2` tables at `92%` / $r = 5$ — `50%` fewer Pass-1 probes) with zero loss of recall.
 
-Because each table is read-only and stores `UInt64` hashes contiguously alongside node indices, `DispatchQueue.concurrentPerform` queries all unique nodes in parallel across CPU cores with L1/L2 cache locality (`400,000` items cluster in under `1` second at `92%` with `90°` rotations). For `Apple Vision` libraries larger than `2,500` items, `6` independent `12`-bit Rademacher LSH band tables with `1`-bit multi-probe generate candidate pairs before verifying exact `vDSP_dotpr` cosine similarity.
+Because all $m$ CSR tables are built concurrently across CPU cores and each parallel query worker uses a `36 KB` L1-resident open-addressed neighbor table plus sparse adjacency limited to matched nodes, `400,000` items cluster in under `0.5` seconds at `92%` with `90°` rotations. For `Apple Vision` libraries larger than `2,500` items, a static precomputed `72 × 64` Rademacher projection table feeds `6` independent `12`-bit LSH band tables with `1`-bit multi-probe before verifying exact `vDSP_dotpr` cosine similarity.
 
 #### Star-Pivot Graph Partitioning vs. Single-Linkage `Union-Find`
 
@@ -134,8 +134,8 @@ $$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text
 
 ### 6. Systems Concurrency and SQLite WAL Persistence
 
-- **Streaming catalog & bounded task pool**: `PhotoLibraryScanner` streams `PHFetchResult` in `1,000`-item `autoreleasepool` batches (resolving warm SQLite cache hits synchronously with zero retained `PHAsset` objects and zero spawned `Task` overhead) and launches at most $W = \min(8, \text{activeProcessorCount})$ concurrent decode workers for cache misses. Peak decode memory scales as $O(W)$ rather than $O(N)$, and UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
-- **SQLite WAL & compact binary signatures (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; sqlite3_busy_timeout(5000)`) with single-query bulk startup loading (`loadAll()`), compact little-endian `APD1` binary signature blobs (~`108 B` per photo with transparent legacy JSON fallback), pre-compiled `sqlite3_stmt` handles, and `250`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache updates clear stale `SHA-256` and `byte_size` columns whenever `mod_timestamp` changes and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
+- **Streaming catalog & deferred XPC hydration**: `PhotoLibraryScanner` streams `PHFetchResult` in `1,000`-item `autoreleasepool` batches (resolving warm SQLite cache hits synchronously with zero retained `PHAsset` objects and zero spawned `Task` overhead), prefetches cold items in `128`-item `PHCachingImageManager` windows across up to `24` concurrent workers, and defers `PHAssetResource` metadata calls strictly to assets that land inside duplicate groups (~`95%` fewer `photolibraryd` XPC calls). UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
+- **Zero-copy SQLite WAL & compact binary signatures (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; sqlite3_busy_timeout(5000)`) with single-query bulk startup loading (`loadAll()`), direct raw-pointer `APD1` binary decoding into inline `SIMD4<UInt64>` signatures (zero intermediate `Data` or `[UInt64]` heap allocations, transparent legacy JSON fallback), pre-compiled `sqlite3_stmt` handles, and `500`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache updates clear stale `SHA-256` and `byte_size` columns whenever `mod_timestamp` changes and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
 
 ## Privacy and Security
 

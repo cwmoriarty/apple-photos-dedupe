@@ -49,7 +49,7 @@ public actor PhotoLibraryScanner {
     ]
 
     private static var workerLimit: Int {
-        min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        min(24, max(8, ProcessInfo.processInfo.activeProcessorCount * 2))
     }
 
     public init(cacheStore: HashCacheStore? = nil) {
@@ -68,37 +68,105 @@ public actor PhotoLibraryScanner {
         isCancelled: (@Sendable () -> Bool)? = nil
     ) -> [DuplicateGroup] {
         if isCancelled?() == true { return [] }
-        let usableRecords = records.filter { !$0.signature.isSkippedICloud }
-        guard usableRecords.count >= 2 else { return [] }
+        guard records.count >= 2 else { return [] }
 
-        let enrichedRecords: [ScannedItemRecord] = usableRecords.map { rec in
-            let shouldLock = protectedAlbumAssetIDs.map { $0.contains(rec.asset.id) } ?? rec.asset.inProtectedAlbum
-            guard shouldLock != rec.asset.inProtectedAlbum else { return rec }
-            let updated = CandidateAsset(
-                id: rec.asset.id,
-                filename: rec.asset.filename,
-                pixelWidth: rec.asset.pixelWidth,
-                pixelHeight: rec.asset.pixelHeight,
-                byteSize: rec.asset.byteSize,
-                duration: rec.asset.duration,
-                creationDate: rec.asset.creationDate,
-                modificationDate: rec.asset.modificationDate,
-                formatFidelity: rec.asset.formatFidelity,
-                mediaKind: rec.asset.mediaKind,
-                isFavorite: rec.asset.isFavorite,
-                inProtectedAlbum: shouldLock,
-                hasLocation: rec.asset.hasLocation,
-                isCorrupt: rec.asset.isCorrupt,
-                localFileURL: rec.asset.localFileURL
-            )
-            return ScannedItemRecord(asset: updated, exactSHA256: rec.exactSHA256, signature: rec.signature)
+        // 1. Tier 1: Exact SHA-256 buckets (only non-nil hashes).
+        var shaBuckets: [String: [Int]] = [:]
+        var imageItems: [(id: String, sig: ImageSignature)] = []
+        imageItems.reserveCapacity(records.count)
+        var videoItems: [(id: String, duration: TimeInterval, sig: ImageSignature)] = []
+
+        for (idx, rec) in records.enumerated() {
+            if rec.signature.isSkippedICloud { continue }
+            if let sha = rec.exactSHA256, !sha.isEmpty {
+                shaBuckets[sha, default: []].append(idx)
+            }
+            guard !rec.signature.isCorrupt else { continue }
+            if rec.asset.mediaKind == .video {
+                videoItems.append((rec.asset.id, rec.asset.duration, rec.signature))
+            } else {
+                imageItems.append((rec.asset.id, rec.signature))
+            }
+        }
+        if isCancelled?() == true { return [] }
+
+        // 2. Tier 2: Perceptual Image & Live Photo Pigeonhole MIH + Star-Pivot clustering.
+        let imageClusters = BKTreeClusterer.cluster(
+            items: imageItems,
+            algorithm: algorithm,
+            minSimilarityPercent: minSimilarityPercent,
+            matchRotations: matchRotations,
+            isCancelled: isCancelled
+        )
+        if isCancelled?() == true { return [] }
+
+        // 3. Tier 3: Duration-sorted sliding-window video keyframe star-pivot medoid clustering.
+        let videoClusters = BKTreeClusterer.clusterVideos(
+            items: videoItems,
+            minSimilarityPercent: minSimilarityPercent,
+            matchRotations: matchRotations,
+            isCancelled: isCancelled
+        )
+        if isCancelled?() == true { return [] }
+
+        // Fast exit if zero exact, image, or video duplicates exist (zero Dictionary / Union-Find allocations!).
+        let hasExactDupes = shaBuckets.values.contains { $0.count >= 2 }
+        guard hasExactDupes || !imageClusters.isEmpty || !videoClusters.isEmpty else {
+            return []
         }
 
-        let byID = Dictionary(uniqueKeysWithValues: enrichedRecords.map { ($0.asset.id, $0) })
-        let indexByID = Dictionary(uniqueKeysWithValues: enrichedRecords.enumerated().map { ($0.element.asset.id, $0.offset) })
-        var parent = Array(0..<enrichedRecords.count)
-        var tierByRoot = Array(repeating: MatchTier.exactSHA256, count: enrichedRecords.count)
-        var simByRoot = Array(repeating: 100, count: enrichedRecords.count)
+        // Collect ONLY the small subset of asset IDs that actually appear in >= 1 cluster (skips 95%+ singletons!).
+        var activeIDs = Set<String>()
+        for indices in shaBuckets.values where indices.count >= 2 {
+            for idx in indices { activeIDs.insert(records[idx].asset.id) }
+        }
+        for cluster in imageClusters {
+            for id in cluster.memberIDs { activeIDs.insert(id) }
+        }
+        for cluster in videoClusters {
+            for id in cluster.memberIDs { activeIDs.insert(id) }
+        }
+
+        var activeRecords: [ScannedItemRecord] = []
+        activeRecords.reserveCapacity(activeIDs.count)
+        var compactIndexByID: [String: Int] = [:]
+        compactIndexByID.reserveCapacity(activeIDs.count)
+
+        for rec in records where !rec.signature.isSkippedICloud && activeIDs.contains(rec.asset.id) {
+            let finalRec: ScannedItemRecord
+            let shouldLock = protectedAlbumAssetIDs.map { $0.contains(rec.asset.id) } ?? rec.asset.inProtectedAlbum
+            if shouldLock != rec.asset.inProtectedAlbum {
+                let updated = CandidateAsset(
+                    id: rec.asset.id,
+                    filename: rec.asset.filename,
+                    pixelWidth: rec.asset.pixelWidth,
+                    pixelHeight: rec.asset.pixelHeight,
+                    byteSize: rec.asset.byteSize,
+                    duration: rec.asset.duration,
+                    creationDate: rec.asset.creationDate,
+                    modificationDate: rec.asset.modificationDate,
+                    formatFidelity: rec.asset.formatFidelity,
+                    mediaKind: rec.asset.mediaKind,
+                    isFavorite: rec.asset.isFavorite,
+                    inProtectedAlbum: shouldLock,
+                    hasLocation: rec.asset.hasLocation,
+                    isCorrupt: rec.asset.isCorrupt,
+                    localFileURL: rec.asset.localFileURL
+                )
+                finalRec = ScannedItemRecord(asset: updated, exactSHA256: rec.exactSHA256, signature: rec.signature)
+            } else {
+                finalRec = rec
+            }
+            compactIndexByID[finalRec.asset.id] = activeRecords.count
+            activeRecords.append(finalRec)
+        }
+
+        let m = activeRecords.count
+        guard m >= 2 else { return [] }
+
+        var parent = Array(0..<m)
+        var tierByRoot = Array(repeating: MatchTier.exactSHA256, count: m)
+        var simByRoot = Array(repeating: 100, count: m)
 
         func find(_ x: Int) -> Int {
             var r = x
@@ -132,38 +200,19 @@ public actor PhotoLibraryScanner {
             }
         }
 
-        // 1. Tier 1: Exact SHA-256 buckets
-        var shaBuckets: [String: [Int]] = [:]
-        for (idx, rec) in enrichedRecords.enumerated() {
-            if let sha = rec.exactSHA256, !sha.isEmpty {
-                shaBuckets[sha, default: []].append(idx)
-            }
-        }
         for indices in shaBuckets.values where indices.count >= 2 {
-            for k in 1..<indices.count {
-                unite(indices[0], indices[k], tier: .exactSHA256, sim: 100)
+            let compactIdxs = indices.compactMap { compactIndexByID[records[$0].asset.id] }
+            guard let first = compactIdxs.first else { continue }
+            for idx in compactIdxs.dropFirst() {
+                unite(first, idx, tier: .exactSHA256, sim: 100)
             }
         }
 
-        // 2. Tier 2: Perceptual Image & Live Photo star-pivot BK-Tree clustering
-        let imageItems: [(id: String, sig: ImageSignature)] = enrichedRecords.compactMap { rec in
-            guard rec.asset.mediaKind != .video, !rec.signature.isCorrupt else { return nil }
-            return (rec.asset.id, rec.signature)
-        }
-        let imageClusters = BKTreeClusterer.cluster(
-            items: imageItems,
-            algorithm: algorithm,
-            minSimilarityPercent: minSimilarityPercent,
-            matchRotations: matchRotations,
-            isCancelled: isCancelled
-        )
-        if isCancelled?() == true { return [] }
         for cluster in imageClusters {
-            let indices = cluster.memberIDs.compactMap { indexByID[$0] }
+            let indices = cluster.memberIDs.compactMap { compactIndexByID[$0] }
             guard let first = indices.first else { continue }
-            // Check whether every member shares the exact same non-nil SHA-256
-            let shas = Set(indices.compactMap { enrichedRecords[$0].exactSHA256 })
-            let allExact = shas.count == 1 && indices.allSatisfy { enrichedRecords[$0].exactSHA256 != nil }
+            let shas = Set(indices.compactMap { activeRecords[$0].exactSHA256 })
+            let allExact = shas.count == 1 && indices.allSatisfy { activeRecords[$0].exactSHA256 != nil }
             let tier: MatchTier = allExact ? .exactSHA256 : .perceptualImage
             let sim = allExact ? 100 : cluster.similarityPercent
             for idx in indices.dropFirst() {
@@ -171,23 +220,11 @@ public actor PhotoLibraryScanner {
             }
         }
 
-        // 3. Tier 3: Duration-sorted sliding-window video keyframe star-pivot medoid clustering.
-        let videoItems: [(id: String, duration: TimeInterval, sig: ImageSignature)] = enrichedRecords.compactMap { rec in
-            guard rec.asset.mediaKind == .video, !rec.signature.isCorrupt else { return nil }
-            return (rec.asset.id, rec.asset.duration, rec.signature)
-        }
-        let videoClusters = BKTreeClusterer.clusterVideos(
-            items: videoItems,
-            minSimilarityPercent: minSimilarityPercent,
-            matchRotations: matchRotations,
-            isCancelled: isCancelled
-        )
-        if isCancelled?() == true { return [] }
         for cluster in videoClusters {
-            let indices = cluster.memberIDs.compactMap { indexByID[$0] }
+            let indices = cluster.memberIDs.compactMap { compactIndexByID[$0] }
             guard let first = indices.first else { continue }
-            let shas = Set(indices.compactMap { enrichedRecords[$0].exactSHA256 })
-            let allExact = shas.count == 1 && indices.allSatisfy { enrichedRecords[$0].exactSHA256 != nil }
+            let shas = Set(indices.compactMap { activeRecords[$0].exactSHA256 })
+            let allExact = shas.count == 1 && indices.allSatisfy { activeRecords[$0].exactSHA256 != nil }
             let tier: MatchTier = allExact ? .exactSHA256 : .videoKeyframes
             let sim = allExact ? 100 : cluster.similarityPercent
             for idx in indices.dropFirst() {
@@ -195,15 +232,17 @@ public actor PhotoLibraryScanner {
             }
         }
 
-        // Assemble final DuplicateGroups with KeepPolicy ranking
+        // Assemble final DuplicateGroups with KeepPolicy ranking (only over m clustered items!).
         var componentIndices: [Int: [Int]] = [:]
-        for i in 0..<enrichedRecords.count {
+        componentIndices.reserveCapacity(m / 2)
+        for i in 0..<m {
             componentIndices[find(i), default: []].append(i)
         }
 
         var groups: [DuplicateGroup] = []
+        groups.reserveCapacity(componentIndices.count)
         for (root, memberIdxs) in componentIndices where memberIdxs.count >= 2 {
-            let assets = memberIdxs.compactMap { byID[enrichedRecords[$0].asset.id]?.asset }
+            let assets = memberIdxs.map { activeRecords[$0].asset }
             let decision = policy.selectDuplicatesToStage(in: assets)
             guard let keeperID = decision.keeperID else { continue }
             let orderedAssets = assets.sorted { lhs, rhs in
@@ -212,8 +251,8 @@ public actor PhotoLibraryScanner {
                 if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
                 return lhs.pixelCount > rhs.pixelCount
             }
-            let shas = Set(memberIdxs.compactMap { enrichedRecords[$0].exactSHA256 })
-            let isAllExact = shas.count == 1 && memberIdxs.allSatisfy { enrichedRecords[$0].exactSHA256 != nil }
+            let shas = Set(memberIdxs.compactMap { activeRecords[$0].exactSHA256 })
+            let isAllExact = shas.count == 1 && memberIdxs.allSatisfy { activeRecords[$0].exactSHA256 != nil }
             groups.append(DuplicateGroup(
                 matchTier: isAllExact ? .exactSHA256 : tierByRoot[root],
                 similarityPercent: isAllExact ? 100 : simByRoot[root],
@@ -354,6 +393,7 @@ public actor PhotoLibraryScanner {
         policy: KeepPolicy,
         onProgress: (@Sendable (ScanProgress) -> Void)? = nil
     ) async throws -> ScanSession {
+        let scanStart = ProcessInfo.processInfo.systemUptime
         let didAccess = folderURL.startAccessingSecurityScopedResource()
         defer {
             if didAccess { folderURL.stopAccessingSecurityScopedResource() }
@@ -429,9 +469,10 @@ public actor PhotoLibraryScanner {
             allCached = loaded
         }
 
-        // Tier 1 fast-path: compute 4 KB head/tail slice digests only where exact byte sizes collide.
+        // Tier 1 fast-path: compute 4 KB head/tail slice digests in parallel only where exact byte sizes collide.
         var partialByID: [String: String] = [:]
         var partialCounts: [String: Int] = [:]
+        var partialMisses: [FileMeta] = []
         for meta in metas where (sizeCounts[meta.byteSize] ?? 0) >= 2 {
             try Task.checkCancellation()
             if let hit = allCached[meta.id],
@@ -442,10 +483,40 @@ public actor PhotoLibraryScanner {
                 let key = cachedPartial.contains(":") ? cachedPartial : "\(meta.byteSize):\(cachedPartial)"
                 partialByID[meta.id] = key
                 partialCounts[key, default: 0] += 1
-            } else if let p = try? ExactHasher.partialDigest(for: meta.url) {
-                let key = "\(meta.byteSize):\(p)"
-                partialByID[meta.id] = key
-                partialCounts[key, default: 0] += 1
+            } else {
+                partialMisses.append(meta)
+            }
+        }
+
+        if !partialMisses.isEmpty {
+            let pLimit = Self.workerLimit
+            let pSnapshot = partialMisses
+            try await withThrowingTaskGroup(of: (String, String?).self) { group in
+                var pCursor = 0
+                while pCursor < min(pLimit, pSnapshot.count) {
+                    let meta = pSnapshot[pCursor]
+                    pCursor += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        guard let p = try? ExactHasher.partialDigest(for: meta.url) else { return (meta.id, nil) }
+                        return (meta.id, "\(meta.byteSize):\(p)")
+                    }
+                }
+                while let (id, key) = try await group.next() {
+                    if let key {
+                        partialByID[id] = key
+                        partialCounts[key, default: 0] += 1
+                    }
+                    if pCursor < pSnapshot.count {
+                        let meta = pSnapshot[pCursor]
+                        pCursor += 1
+                        group.addTask {
+                            try Task.checkCancellation()
+                            guard let p = try? ExactHasher.partialDigest(for: meta.url) else { return (meta.id, nil) }
+                            return (meta.id, "\(meta.byteSize):\(p)")
+                        }
+                    }
+                }
             }
         }
 
@@ -653,16 +724,84 @@ public actor PhotoLibraryScanner {
             try? await cacheStore?.upsertBatch(pendingUpserts)
         }
 
-        let records = orderedRecords.compactMap { $0 }
+        var records = orderedRecords.compactMap { $0 }
         throttle.emit(phase: "Clustering \(records.count) items…", completed: total, total: total, force: true)
-        let groups = Self.recluster(
+        var groups = Self.recluster(
             records: records,
             algorithm: algorithm,
             minSimilarityPercent: minSimilarityPercent,
             matchRotations: matchRotations,
             policy: policy
         )
-        return ScanSession(records: records, groups: groups, scannedCount: metas.count, cacheHitCount: cacheHits)
+
+        // Verify full primary-image readability on clustered local image candidates so a truncated file
+        // with an intact EXIF thumbnail can never displace a healthy keeper.
+        if !groups.isEmpty {
+            var clusteredImageIDs = Set<String>()
+            for grp in groups {
+                for asset in grp.assets where asset.mediaKind != .video && asset.localFileURL != nil && !asset.isCorrupt {
+                    clusteredImageIDs.insert(asset.id)
+                }
+            }
+            if !clusteredImageIDs.isEmpty {
+                var indexByID: [String: Int] = [:]
+                indexByID.reserveCapacity(clusteredImageIDs.count)
+                for (i, rec) in records.enumerated() where clusteredImageIDs.contains(rec.asset.id) {
+                    indexByID[rec.asset.id] = i
+                }
+                let verifyTargets: [(Int, URL)] = indexByID.values.compactMap { i in
+                    guard let url = records[i].asset.localFileURL else { return nil }
+                    return (i, url)
+                }
+                var newlyCorruptIndices: [Int] = []
+                try await withThrowingTaskGroup(of: (Int, Bool).self) { group in
+                    var vCursor = 0
+                    while vCursor < min(limit, verifyTargets.count) {
+                        let (i, url) = verifyTargets[vCursor]
+                        vCursor += 1
+                        group.addTask { (i, PerceptualHasher.verifyImageFileReadable(at: url)) }
+                    }
+                    while let (i, ok) = try await group.next() {
+                        if !ok { newlyCorruptIndices.append(i) }
+                        if vCursor < verifyTargets.count {
+                            let (nextI, nextURL) = verifyTargets[vCursor]
+                            vCursor += 1
+                            group.addTask { (nextI, PerceptualHasher.verifyImageFileReadable(at: nextURL)) }
+                        }
+                    }
+                }
+                if !newlyCorruptIndices.isEmpty {
+                    for i in newlyCorruptIndices {
+                        let rec = records[i]
+                        let a = rec.asset
+                        let corruptAsset = CandidateAsset(
+                            id: a.id, filename: a.filename, pixelWidth: a.pixelWidth, pixelHeight: a.pixelHeight,
+                            byteSize: a.byteSize, duration: a.duration, creationDate: a.creationDate,
+                            modificationDate: a.modificationDate, formatFidelity: a.formatFidelity,
+                            mediaKind: a.mediaKind, isFavorite: a.isFavorite, inProtectedAlbum: a.inProtectedAlbum,
+                            hasLocation: a.hasLocation, isCorrupt: true, localFileURL: a.localFileURL
+                        )
+                        records[i] = ScannedItemRecord(asset: corruptAsset, exactSHA256: rec.exactSHA256, signature: .corrupt)
+                    }
+                    groups = Self.recluster(
+                        records: records,
+                        algorithm: algorithm,
+                        minSimilarityPercent: minSimilarityPercent,
+                        matchRotations: matchRotations,
+                        policy: policy
+                    )
+                }
+            }
+        }
+
+        let elapsed = ProcessInfo.processInfo.systemUptime - scanStart
+        return ScanSession(
+            records: records,
+            groups: groups,
+            scannedCount: metas.count,
+            cacheHitCount: cacheHits,
+            elapsedSeconds: elapsed
+        )
     }
 
     // MARK: - Apple Photos Library Scan
@@ -676,6 +815,7 @@ public actor PhotoLibraryScanner {
         policy: KeepPolicy,
         onProgress: (@Sendable (ScanProgress) -> Void)? = nil
     ) async throws -> ScanSession {
+        let scanStart = ProcessInfo.processInfo.systemUptime
         guard await stager.requestAccess() else {
             throw PhotoStagerError.unauthorized
         }
@@ -736,8 +876,8 @@ public actor PhotoLibraryScanner {
 
                         if let cached = validCached,
                            let cachedSig = cached.signature,
-                           let cachedFilename = cached.filename,
-                           !cachedFilename.isEmpty,
+                           !cachedSig.isCorrupt,
+                           !cachedSig.isSkippedICloud,
                            (!needVision || !cachedSig.visionPrints.isEmpty || asset.mediaType == .video)
                         {
                             let isLive = asset.mediaSubtypes.contains(.photoLive)
@@ -749,16 +889,19 @@ public actor PhotoLibraryScanner {
                             } else {
                                 mediaKind = .photo
                             }
+                            let displayFilename = (cached.filename?.isEmpty == false)
+                                ? cached.filename!
+                                : "Asset-\(id.prefix(8))"
                             let candidate = CandidateAsset(
                                 id: id,
-                                filename: cachedFilename,
+                                filename: displayFilename,
                                 pixelWidth: asset.pixelWidth,
                                 pixelHeight: asset.pixelHeight,
                                 byteSize: cached.byteSize,
                                 duration: asset.duration,
                                 creationDate: asset.creationDate,
                                 modificationDate: modDate,
-                                formatFidelity: MediaFormatFidelity.infer(filename: cachedFilename, utiIdentifier: cached.uti),
+                                formatFidelity: MediaFormatFidelity.infer(filename: displayFilename, utiIdentifier: cached.uti),
                                 mediaKind: mediaKind,
                                 isFavorite: asset.isFavorite,
                                 inProtectedAlbum: isLocked,
@@ -767,7 +910,6 @@ public actor PhotoLibraryScanner {
                             )
                             orderedRecords.append(ScannedItemRecord(asset: candidate, exactSHA256: cached.fullSHA256, signature: cachedSig))
                             cacheHits += 1
-                            if cachedSig.isSkippedICloud { skippedICloudCount += 1 }
                         } else {
                             orderedRecords.append(nil)
                             misses.append(PhotoMiss(recordIndex: recordIdx, fetchIndex: idx, cached: validCached, isLocked: isLocked))
@@ -801,6 +943,43 @@ public actor PhotoLibraryScanner {
         if !misses.isEmpty {
             let missesSnapshot = misses
             let missCount = missesSnapshot.count
+            let cachingManager = SendableCachingImageManager(PHCachingImageManager())
+            let fastTargetSize = CGSize(width: 96, height: 96)
+            let fastPreheatOpts = PHImageRequestOptions()
+            fastPreheatOpts.deliveryMode = .fastFormat
+            fastPreheatOpts.resizeMode = .fast
+            fastPreheatOpts.isNetworkAccessAllowed = false
+
+            let preheatWindow = 128
+            var lastPreheatedEnd = 0
+            func advancePreheat(from cursor: Int) {
+                guard !needVision, cursor >= lastPreheatedEnd else { return }
+                let nextEnd = min(missCount, cursor + preheatWindow)
+                var batch: [PHAsset] = []
+                batch.reserveCapacity(nextEnd - cursor)
+                autoreleasepool {
+                    for i in cursor..<nextEnd {
+                        let a = fetchResult.object(at: missesSnapshot[i].fetchIndex)
+                        if a.mediaType == .image {
+                            batch.append(a)
+                        }
+                    }
+                }
+                if !batch.isEmpty {
+                    cachingManager.manager.startCachingImages(
+                        for: batch,
+                        targetSize: fastTargetSize,
+                        contentMode: .aspectFit,
+                        options: fastPreheatOpts
+                    )
+                }
+                lastPreheatedEnd = nextEnd
+            }
+
+            defer {
+                cachingManager.manager.stopCachingImagesForAllAssets()
+            }
+
             try await withThrowingTaskGroup(of: PhotosWorkerOutput.self) { group in
                 func enqueuePhoto(_ miss: PhotoMiss) {
                     let wrapped = autoreleasepool {
@@ -816,35 +995,35 @@ public actor PhotoLibraryScanner {
                         let modDate = asset.modificationDate ?? asset.creationDate ?? Date(timeIntervalSince1970: 0)
                         let modTS = modDate.timeIntervalSince1970
 
-                        var filename = cached?.filename ?? ""
-                        var uti = cached?.uti
+                        // Defer PHAssetResource XPC metadata round-trips strictly to clustered duplicates after matching
+                        // (skips 90%-98% of photolibraryd XPC calls on unique singleton photos).
+                        let cachedFilename = (cached?.filename?.isEmpty == false) ? cached?.filename : nil
+                        let displayFilename = cachedFilename ?? "Asset-\(id.prefix(8))"
+                        let uti = cached?.uti
                         let byteSize = cached?.byteSize ?? 0
                         let fullSHA = cached?.fullSHA256
-                        var isLive = asset.mediaSubtypes.contains(.photoLive)
+                        let isLive = asset.mediaSubtypes.contains(.photoLive)
                         let sig: ImageSignature
                         var wasHit = false
                         var needsUpsert = false
 
-                        // Fetch public PHAssetResource metadata only on cache miss (zero undocumented KVC).
-                        let resources = PHAssetResource.assetResources(for: asset)
-                        let primary = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first
-                        filename = primary?.originalFilename ?? "Asset-\(id.prefix(8))"
-                        uti = primary?.uniformTypeIdentifier
-                        if resources.contains(where: { $0.type == .pairedVideo }) {
-                            isLive = true
-                        }
-
                         if let cachedSig = cached?.signature,
+                           !cachedSig.isCorrupt,
+                           !cachedSig.isSkippedICloud,
                            (!needVision || !cachedSig.visionPrints.isEmpty || asset.mediaType == .video)
                         {
                             sig = cachedSig
                             wasHit = true
-                            needsUpsert = true
                         } else if asset.mediaType == .video {
                             sig = await Self.hashPhotosVideo(asset, allowNetworkAccess: allowICloudDownloads)
                             needsUpsert = !sig.isCorrupt && !sig.isSkippedICloud
                         } else {
-                            sig = await Self.hashPhotosImage(asset, allowNetworkAccess: allowICloudDownloads, computeVision: needVision)
+                            sig = await Self.hashPhotosImage(
+                                asset,
+                                cachingManager: cachingManager.manager,
+                                allowNetworkAccess: allowICloudDownloads,
+                                computeVision: needVision
+                            )
                             needsUpsert = !sig.isCorrupt && !sig.isSkippedICloud
                         }
 
@@ -859,14 +1038,14 @@ public actor PhotoLibraryScanner {
 
                         let candidate = CandidateAsset(
                             id: id,
-                            filename: filename,
+                            filename: displayFilename,
                             pixelWidth: asset.pixelWidth,
                             pixelHeight: asset.pixelHeight,
                             byteSize: byteSize,
                             duration: asset.duration,
                             creationDate: asset.creationDate,
                             modificationDate: modDate,
-                            formatFidelity: MediaFormatFidelity.infer(filename: filename, utiIdentifier: uti),
+                            formatFidelity: MediaFormatFidelity.infer(filename: displayFilename, utiIdentifier: uti),
                             mediaKind: mediaKind,
                             isFavorite: asset.isFavorite,
                             inProtectedAlbum: isLocked,
@@ -882,7 +1061,7 @@ public actor PhotoLibraryScanner {
                             pixelWidth: asset.pixelWidth,
                             pixelHeight: asset.pixelHeight,
                             duration: asset.duration,
-                            filename: filename,
+                            filename: cachedFilename,
                             uti: uti,
                             partialSHA256: nil,
                             fullSHA256: fullSHA,
@@ -893,6 +1072,7 @@ public actor PhotoLibraryScanner {
                     }
                 }
 
+                advancePreheat(from: 0)
                 var nextMiss = 0
                 while nextMiss < min(limit, missCount) {
                     enqueuePhoto(missesSnapshot[nextMiss])
@@ -906,15 +1086,18 @@ public actor PhotoLibraryScanner {
                     if out.record.signature.isSkippedICloud { skippedICloudCount += 1 }
                     if let u = out.upsert {
                         pendingUpserts.append(u)
-                        if pendingUpserts.count >= 250 {
+                        if pendingUpserts.count >= 500 {
                             try? await cacheStore?.upsertBatch(pendingUpserts)
                             pendingUpserts.removeAll(keepingCapacity: true)
                         }
                     }
                     completed += 1
-                    throttle.emit(phase: "Scanning \(out.record.asset.filename)", completed: completed, total: total)
+                    throttle.emit(phase: "Scanning Apple Photos…", completed: completed, total: total)
 
                     if nextMiss < missCount {
+                        if nextMiss >= lastPreheatedEnd {
+                            advancePreheat(from: nextMiss)
+                        }
                         enqueuePhoto(missesSnapshot[nextMiss])
                         nextMiss += 1
                     }
@@ -927,14 +1110,12 @@ public actor PhotoLibraryScanner {
             pendingUpserts.removeAll()
         }
 
-        let records = orderedRecords.compactMap { $0 }
+        var records = orderedRecords.compactMap { $0 }
         try Task.checkCancellation()
 
-        // Cluster once using fast Pigeonhole Multi-Index Hashing and return results immediately.
-        // Exact byte-size / SHA-256 verification on Apple Photos groups is fetched lazily on group selection
-        // so 400k-item scans never block for minutes streaming full-res assets at the end of a scan.
+        // Cluster once using fast Pigeonhole Multi-Index Hashing.
         throttle.emit(phase: "Clustering \(records.count) items…", completed: total, total: total, force: true)
-        let groups = Self.recluster(
+        var groups = Self.recluster(
             records: records,
             algorithm: algorithm,
             minSimilarityPercent: minSimilarityPercent,
@@ -942,12 +1123,115 @@ public actor PhotoLibraryScanner {
             policy: policy,
             protectedAlbumAssetIDs: lockedAssetIDs
         )
+
+        // Post-cluster metadata hydration: fetch PHAssetResource filename/UTI/Live-Photo ONLY for assets
+        // that landed inside a duplicate group and still have a placeholder filename (~1%-5% of library).
+        if !groups.isEmpty {
+            var placeholderIDs = Set<String>()
+            for grp in groups {
+                for a in grp.assets where a.filename.hasPrefix("Asset-") {
+                    placeholderIDs.insert(a.id)
+                }
+            }
+            if !placeholderIDs.isEmpty {
+                throttle.emit(
+                    phase: "Hydrating metadata for \(placeholderIDs.count) matched items…",
+                    completed: total,
+                    total: total,
+                    force: true
+                )
+                var recordIndexByID: [String: Int] = [:]
+                recordIndexByID.reserveCapacity(placeholderIDs.count)
+                for (i, rec) in records.enumerated() where placeholderIDs.contains(rec.asset.id) {
+                    recordIndexByID[rec.asset.id] = i
+                }
+
+                let idArray = Array(placeholderIDs)
+                var hydratedUpserts: [CacheUpsertEntry] = []
+                hydratedUpserts.reserveCapacity(min(500, idArray.count))
+
+                var chunkStart = 0
+                while chunkStart < idArray.count {
+                    try Task.checkCancellation()
+                    let chunkEnd = min(idArray.count, chunkStart + 500)
+                    let slice = Array(idArray[chunkStart..<chunkEnd])
+                    autoreleasepool {
+                        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: slice, options: nil)
+                        fetched.enumerateObjects { asset, _, _ in
+                            let id = asset.localIdentifier
+                            guard let recIdx = recordIndexByID[id] else { return }
+                            let rec = records[recIdx]
+                            let resources = PHAssetResource.assetResources(for: asset)
+                            let primary = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first
+                            let realName = primary?.originalFilename ?? rec.asset.filename
+                            let realUTI = primary?.uniformTypeIdentifier
+                            var mediaKind = rec.asset.mediaKind
+                            if mediaKind != .video && resources.contains(where: { $0.type == .pairedVideo }) {
+                                mediaKind = .livePhoto
+                            }
+                            let updatedAsset = CandidateAsset(
+                                id: rec.asset.id,
+                                filename: realName,
+                                pixelWidth: rec.asset.pixelWidth,
+                                pixelHeight: rec.asset.pixelHeight,
+                                byteSize: rec.asset.byteSize,
+                                duration: rec.asset.duration,
+                                creationDate: rec.asset.creationDate,
+                                modificationDate: rec.asset.modificationDate,
+                                formatFidelity: MediaFormatFidelity.infer(filename: realName, utiIdentifier: realUTI),
+                                mediaKind: mediaKind,
+                                isFavorite: rec.asset.isFavorite,
+                                inProtectedAlbum: rec.asset.inProtectedAlbum,
+                                hasLocation: rec.asset.hasLocation,
+                                isCorrupt: rec.asset.isCorrupt
+                            )
+                            records[recIdx] = ScannedItemRecord(asset: updatedAsset, exactSHA256: rec.exactSHA256, signature: rec.signature)
+                            let modTS = (rec.asset.modificationDate ?? rec.asset.creationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970
+                            hydratedUpserts.append(CacheUpsertEntry(
+                                assetID: id,
+                                modificationTimestamp: modTS,
+                                byteSize: rec.asset.byteSize,
+                                pixelWidth: rec.asset.pixelWidth,
+                                pixelHeight: rec.asset.pixelHeight,
+                                duration: rec.asset.duration,
+                                filename: realName,
+                                uti: realUTI,
+                                partialSHA256: nil,
+                                fullSHA256: rec.exactSHA256,
+                                signature: rec.signature
+                            ))
+                        }
+                    }
+                    if hydratedUpserts.count >= 500 {
+                        try? await cacheStore?.upsertBatch(hydratedUpserts)
+                        hydratedUpserts.removeAll(keepingCapacity: true)
+                    }
+                    chunkStart = chunkEnd
+                }
+                if !hydratedUpserts.isEmpty {
+                    try? await cacheStore?.upsertBatch(hydratedUpserts)
+                }
+
+                // Re-rank groups with exact hydrated format fidelity (RAW/PNG/HEIC/JPEG) and Live Photo flags.
+                groups = Self.recluster(
+                    records: records,
+                    algorithm: algorithm,
+                    minSimilarityPercent: minSimilarityPercent,
+                    matchRotations: matchRotations,
+                    policy: policy,
+                    protectedAlbumAssetIDs: lockedAssetIDs
+                )
+            }
+        }
+
+        let elapsed = ProcessInfo.processInfo.systemUptime - scanStart
         return ScanSession(
             records: records,
             groups: groups,
             scannedCount: total,
             cacheHitCount: cacheHits,
-            skippedICloudCount: skippedICloudCount
+            skippedICloudCount: skippedICloudCount,
+            elapsedSeconds: elapsed
         )
     }
 
@@ -1157,13 +1441,15 @@ public actor PhotoLibraryScanner {
     private final class ImageRequestGate: @unchecked Sendable {
         private let lock = NSLock()
         private let minPreviewDimension: Int
+        private let imageManager: PHImageManager
         private var continuation: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>?
         private var requestID: PHImageRequestID = PHInvalidImageRequestID
         private var fallbackImage: CGImage?
         private var cancelled = false
 
-        init(minPreviewDimension: Int = 128) {
+        init(minPreviewDimension: Int = 128, imageManager: PHImageManager = PHImageManager.default()) {
             self.minPreviewDimension = minPreviewDimension
+            self.imageManager = imageManager
         }
 
         func attach(_ cont: CheckedContinuation<(cgImage: CGImage?, isInCloudSkipped: Bool), Never>) {
@@ -1185,7 +1471,7 @@ public actor PhotoLibraryScanner {
             shouldCancel = cancelled && id != PHInvalidImageRequestID
             lock.unlock()
             if shouldCancel {
-                PHImageManager.default().cancelImageRequest(id)
+                imageManager.cancelImageRequest(id)
             }
         }
 
@@ -1224,7 +1510,7 @@ public actor PhotoLibraryScanner {
             lock.unlock()
 
             if reqID != PHInvalidImageRequestID {
-                PHImageManager.default().cancelImageRequest(reqID)
+                imageManager.cancelImageRequest(reqID)
             }
             if let cont {
                 if useFallbackIfLargeEnough, let fb, max(fb.width, fb.height) >= minPreviewDimension {
@@ -1306,11 +1592,71 @@ public actor PhotoLibraryScanner {
         }
     }
 
+    private final class SendableCachingImageManager: @unchecked Sendable {
+        let manager: PHCachingImageManager
+        init(_ manager: PHCachingImageManager) { self.manager = manager }
+    }
+
+    /// Reads directly from Apple Photos' pre-baked EXIF-oriented thumbnail strip via `.fastFormat` (~0.15ms/photo)
+    /// when only 32x32 perceptual hashing is needed; returns nil if strip image is absent or < 48 px.
+    private static func requestFastThumbnailStripCGImage(
+        _ asset: PHAsset,
+        manager: PHCachingImageManager
+    ) async -> CGImage? {
+        let opts = PHImageRequestOptions()
+        opts.deliveryMode = .fastFormat
+        opts.resizeMode = .fast
+        opts.isNetworkAccessAllowed = false
+        opts.isSynchronous = false
+
+        let gate = ImageRequestGate(minPreviewDimension: 48, imageManager: manager)
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(4))
+            gate.cancelOrTimeout(useFallbackIfLargeEnough: true)
+        }
+        defer { watchdog.cancel() }
+
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                let reqID = manager.requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 96, height: 96),
+                    contentMode: .aspectFit,
+                    options: opts
+                ) { nsImage, info in
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    if isCancelled {
+                        gate.finish((nil, true))
+                        return
+                    }
+                    let cg = nsImage?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                    if let cg, min(cg.width, cg.height) >= 48 {
+                        gate.finish((cg, false))
+                    } else {
+                        gate.finish((nil, false))
+                    }
+                }
+                gate.setRequestID(reqID)
+            }
+        } onCancel: {
+            gate.cancelOrTimeout(useFallbackIfLargeEnough: false)
+        }
+        return result.cgImage
+    }
+
     private static func hashPhotosImage(
         _ asset: PHAsset,
+        cachingManager: PHCachingImageManager? = nil,
         allowNetworkAccess: Bool,
         computeVision: Bool
     ) async -> ImageSignature {
+        // Fast path: read directly from Apple Photos' memory-mapped thumbnail strip for spatial perceptual hashes.
+        if !computeVision, let mgr = cachingManager,
+           let fastCG = await requestFastThumbnailStripCGImage(asset, manager: mgr)
+        {
+            return PerceptualHasher.analyzeCGImage(fastCG, computeVisionPrint: false)
+        }
         let fetched = await requestPhotoKitCGImage(asset, allowNetworkAccess: allowNetworkAccess, computeVision: computeVision)
         guard let cgImage = fetched.cgImage else {
             return fetched.isInCloudSkipped ? .skippedICloud : .corrupt
