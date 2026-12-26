@@ -117,6 +117,41 @@ public actor PhotoAlbumStager {
         return totalAdded
     }
 
+    /// Removes the given PHAsset localIdentifiers from the "Review Duplicates" album without touching the library originals.
+    public func unstageCandidates(
+        assetIdentifiers: [String],
+        albumTitle: String = PhotoAlbumStager.defaultAlbumTitle
+    ) async throws -> Int {
+        guard !assetIdentifiers.isEmpty else { return 0 }
+        guard await requestAccess() else { throw PhotoStagerError.unauthorized }
+
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.predicate = NSPredicate(format: "title = %@", albumTitle)
+        let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: fetchOptions)
+        guard let album = collections.firstObject else { return 0 }
+
+        let uniqueIDs = Array(Set(assetIdentifiers))
+        var totalRemoved = 0
+        var start = 0
+        while start < uniqueIDs.count {
+            let end = min(start + Self.batchSize, uniqueIDs.count)
+            let chunk = Array(uniqueIDs[start..<end])
+            let assetsToRemove = autoreleasepool {
+                PHAsset.fetchAssets(withLocalIdentifiers: chunk, options: nil)
+            }
+            if assetsToRemove.count > 0 {
+                try await PHPhotoLibrary.shared().performChanges {
+                    if let req = PHAssetCollectionChangeRequest(for: album) {
+                        req.removeAssets(assetsToRemove)
+                    }
+                }
+                totalRemoved += assetsToRemove.count
+            }
+            start = end
+        }
+        return totalRemoved
+    }
+
     private func findOrCreateAlbum(titled title: String) async throws -> PHAssetCollection {
         let fetchOptions = PHFetchOptions()
         fetchOptions.predicate = NSPredicate(format: "title = %@", title)

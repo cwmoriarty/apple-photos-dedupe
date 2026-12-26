@@ -202,6 +202,7 @@ public enum DuplicateReportExporter {
             "match_tier",
             "similarity_percent",
             "disposition",
+            "decision_reason",
             "filename",
             "format",
             "media_kind",
@@ -226,6 +227,7 @@ public enum DuplicateReportExporter {
                     escapeCSVCell(item.matchTier, preventFormulaInjection: false),
                     String(item.similarityPercent),
                     item.disposition.rawValue,
+                    escapeCSVCell(item.decisionReason ?? "", preventFormulaInjection: true),
                     escapeCSVCell(item.filename, preventFormulaInjection: true),
                     escapeCSVCell(item.format, preventFormulaInjection: false),
                     escapeCSVCell(item.mediaKind, preventFormulaInjection: false),
@@ -255,9 +257,19 @@ public enum DuplicateReportExporter {
     ) -> Data {
         let s = report.summary
         let reclaimableText = ByteCountFormatter.string(fromByteCount: s.reclaimableBytes, countStyle: .file)
-        let exactCount = report.groups.filter { $0.matchTier == MatchTier.exactSHA256.rawValue }.count
-        let visualCount = report.groups.filter { $0.matchTier == MatchTier.perceptualImage.rawValue }.count
-        let videoCount = report.groups.filter { $0.matchTier == MatchTier.videoKeyframes.rawValue }.count
+        let exactGroups = report.groups.filter { $0.matchTier == MatchTier.exactSHA256.rawValue }
+        let visualGroups = report.groups.filter { $0.matchTier == MatchTier.perceptualImage.rawValue }
+        let videoGroups = report.groups.filter { $0.matchTier == MatchTier.videoKeyframes.rawValue }
+        let exactCount = exactGroups.count
+        let visualCount = visualGroups.count
+        let videoCount = videoGroups.count
+        let exactBytes = exactGroups.reduce(Int64(0)) { $0 + $1.reclaimableBytes }
+        let visualBytes = visualGroups.reduce(Int64(0)) { $0 + $1.reclaimableBytes }
+        let videoBytes = videoGroups.reduce(Int64(0)) { $0 + $1.reclaimableBytes }
+        let totalTierBytes = max(1, exactBytes + visualBytes + videoBytes)
+        let exactPct = Int((Double(exactBytes) / Double(totalTierBytes) * 100.0).rounded())
+        let visualPct = Int((Double(visualBytes) / Double(totalTierBytes) * 100.0).rounded())
+        let videoPct = max(0, 100 - exactPct - visualPct)
 
         let throughputCell: String
         if let secs = s.scanElapsedSeconds, secs > 0.001, s.scannedAssetCount > 0 {
@@ -455,12 +467,67 @@ public enum DuplicateReportExporter {
           table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--font-mono); }
           th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
           th { background: var(--well); color: var(--secondary); }
+          .tier-bar-wrap {
+            margin: 0 0 20px; padding: 12px 14px; border-radius: 8px;
+            background: var(--surface); border: 1px solid var(--border);
+          }
+          .tier-bar-head {
+            display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+            font-family: var(--font-mono); font-size: 11px; color: var(--secondary); margin-bottom: 8px;
+          }
+          .tier-bar {
+            display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--well); gap: 2px;
+          }
+          .tier-seg-exact { background: var(--accent); }
+          .tier-seg-visual { background: var(--warn-ink); }
+          .tier-seg-video { background: var(--muted); }
+          .compare-btn {
+            align-self: flex-start; margin-top: 2px; height: 24px; padding: 0 8px;
+            border-radius: 5px; border: 1px solid var(--border); background: var(--surface);
+            color: var(--text); font-family: var(--font-mono); font-size: 11px; cursor: pointer;
+          }
+          .compare-btn:hover { border-color: var(--accent); color: var(--accent); }
+          .print-btn {
+            height: 32px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--border);
+            background: var(--bg); color: var(--text); font-size: 12px; cursor: pointer;
+          }
+          .print-btn:hover { border-color: var(--accent); color: var(--accent); }
+          .visible-count {
+            font-family: var(--font-mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+          }
+          dialog.loupe-modal {
+            width: min(980px, 94vw); padding: 0; border: 1px solid var(--border); border-radius: 12px;
+            background: var(--surface); color: var(--text); box-shadow: 0 24px 64px rgba(0,0,0,0.45);
+          }
+          dialog.loupe-modal::backdrop { background: rgba(16, 15, 14, 0.78); }
+          .loupe-head, .loupe-foot {
+            display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+            padding: 12px 16px; background: var(--bg); border-bottom: 1px solid var(--border);
+          }
+          .loupe-foot { border-bottom: 0; border-top: 1px solid var(--border); font-family: var(--font-mono); font-size: 11px; color: var(--secondary); }
+          .loupe-stage {
+            position: relative; aspect-ratio: 16 / 10; background: #100f0e; overflow: hidden; --wipe: 50%;
+          }
+          .loupe-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+          .loupe-keeper-img { clip-path: inset(0 calc(100% - var(--wipe)) 0 0); }
+          .loupe-curtain {
+            position: absolute; top: 0; bottom: 0; left: var(--wipe); width: 2px; background: var(--accent);
+            transform: translateX(-1px); pointer-events: none;
+          }
+          .loupe-stage.blink-cand .loupe-keeper-img,
+          .loupe-stage.blink-cand .loupe-curtain { opacity: 0; }
+          .loupe-stage.blink-keep .loupe-keeper-img { clip-path: none; }
+          .loupe-stage.blink-keep .loupe-curtain { opacity: 0; }
+          .report-footer {
+            margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--border);
+            font-family: var(--font-mono); font-size: 11px; color: var(--muted);
+          }
           @media (forced-colors: active) {
             .group-sheet, .frame, .stat, .controls, .filter-btn { border: 1px solid CanvasText; }
             .frame.keeper, .filter-btn[aria-pressed="true"] { outline: 2px solid Highlight; }
           }
           @media print {
-            .controls { display: none; }
+            .controls, .compare-btn, dialog { display: none !important; }
             body { background: #ffffff; color: #111111; }
             .sheet { max-width: none; padding: 0; }
           }
@@ -484,12 +551,29 @@ public enum DuplicateReportExporter {
             <div class="stat"><div class="stat-label">Scan throughput</div><div class="stat-val">\(escapeHTML(throughputCell))</div></div>
           </section>
 
+          \(s.reclaimableBytes > 0 ? """
+          <section class="tier-bar-wrap" aria-label="Storage breakdown by match tier">
+            <div class="tier-bar-head">
+              <span>Exact SHA-256: \(escapeHTML(ByteCountFormatter.string(fromByteCount: exactBytes, countStyle: .file))) (\(exactPct)%)</span>
+              <span>Perceptual: \(escapeHTML(ByteCountFormatter.string(fromByteCount: visualBytes, countStyle: .file))) (\(visualPct)%)</span>
+              <span>Video: \(escapeHTML(ByteCountFormatter.string(fromByteCount: videoBytes, countStyle: .file))) (\(videoPct)%)</span>
+            </div>
+            <div class="tier-bar">
+              <div class="tier-seg-exact" style="width:\(exactPct)%"></div>
+              <div class="tier-seg-visual" style="width:\(visualPct)%"></div>
+              <div class="tier-seg-video" style="width:\(videoPct)%"></div>
+            </div>
+          </section>
+          """ : "")
+
           <div class="controls" role="region" aria-label="Filter groups">
             <button type="button" class="filter-btn" data-tier="all" aria-pressed="true">All (\(report.groups.count))</button>
             <button type="button" class="filter-btn" data-tier="exact" aria-pressed="false">Exact (\(exactCount))</button>
             <button type="button" class="filter-btn" data-tier="visual" aria-pressed="false">Perceptual (\(visualCount))</button>
             <button type="button" class="filter-btn" data-tier="video" aria-pressed="false">Video (\(videoCount))</button>
+            <span class="visible-count" id="visible-count">Showing \(report.groups.count) of \(report.groups.count)</span>
             <input type="search" id="search-input" class="search-box" placeholder="Filter by filename" aria-label="Filter groups by filename">
+            <button type="button" class="print-btn" id="print-btn">Print / PDF</button>
           </div>
 
           <main id="groups-root">
@@ -507,6 +591,8 @@ public enum DuplicateReportExporter {
             }
             let searchBlob = group.items.map(\.filename).joined(separator: " ").lowercased()
             let groupReclaim = ByteCountFormatter.string(fromByteCount: group.reclaimableBytes, countStyle: .file)
+            let keeperItem = group.items.first(where: { $0.disposition == .keeper })
+            let keeperThumbPresent = keeperItem.flatMap { thumbnailsByAssetID[$0.assetID] }.map { !$0.isEmpty } ?? false
 
             if gOffset < visualCardLimit {
                 html += """
@@ -530,6 +616,7 @@ public enum DuplicateReportExporter {
                     case .skipped: badgeClass = "badge-other"; badgeText = "SKIPPED"
                     }
 
+                    let hasThumb = (thumbnailsByAssetID[item.assetID]?.isEmpty == false)
                     let thumbMarkup: String
                     if let jpegData = thumbnailsByAssetID[item.assetID], !jpegData.isEmpty {
                         let b64 = jpegData.base64EncodedString()
@@ -546,6 +633,9 @@ public enum DuplicateReportExporter {
                     if item.hasLocation { metaParts.append("GPS") }
 
                     let reasonLine = item.decisionReason.map { "<div class=\"reason\">\(escapeHTML($0))</div>" } ?? ""
+                    let compareButton = (!isKeeper && hasThumb && keeperThumbPresent)
+                        ? "<button type=\"button\" class=\"compare-btn\" data-compare-cand=\"\(escapeHTML(item.filename))\" data-compare-reason=\"\(escapeHTML(item.decisionReason ?? ""))\">Split-Wipe Loupe</button>"
+                        : ""
                     html += """
                       <div class="frame\(isKeeper ? " keeper" : "")">
                         <div class="frame-num"><span>FRAME \(String(format: "%02d", fIdx + 1))</span><span class="badge \(badgeClass)">\(badgeText)</span></div>
@@ -553,6 +643,7 @@ public enum DuplicateReportExporter {
                         <div class="fname" title="\(escapeHTML(item.filename))">\(escapeHTML(item.filename))</div>
                         <div class="exif">\(escapeHTML(metaParts.joined(separator: " · ")))</div>
                         \(reasonLine)
+                        \(compareButton)
                       </div>
                     """
                 }
@@ -562,20 +653,29 @@ public enum DuplicateReportExporter {
 
         if report.groups.count > visualCardLimit {
             html += """
-              <section class="group-sheet">
+              <section class="group-sheet" id="overflow-section">
                 <div class="group-head">
                   <div class="group-title">Additional Groups (#\(visualCardLimit + 1)&ndash;#\(report.groups.count))</div>
                   <div class="group-meta">Tabular index (export JSON or CSV for full programmatic processing)</div>
                 </div>
                 <div class="table-wrap">
                   <table>
-                    <thead><tr><th>Sheet</th><th>Tier</th><th>Sim</th><th>Role</th><th>Filename</th><th>Format</th><th>Pixels</th><th>Size</th></tr></thead>
+                    <thead><tr><th>Sheet</th><th>Tier</th><th>Sim</th><th>Role</th><th>Filename</th><th>Format</th><th>Pixels</th><th>Size</th><th>Reason</th></tr></thead>
                     <tbody>
             """
             for group in report.groups.dropFirst(visualCardLimit) {
+                let tierKey: String
+                if group.matchTier == MatchTier.exactSHA256.rawValue {
+                    tierKey = "exact"
+                } else if group.matchTier == MatchTier.videoKeyframes.rawValue {
+                    tierKey = "video"
+                } else {
+                    tierKey = "visual"
+                }
+                let searchBlob = group.items.map(\.filename).joined(separator: " ").lowercased()
                 for item in group.items {
                     let sizeText = item.byteSize > 0 ? ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file) : "—"
-                    html += "<tr><td>#\(group.groupIndex)</td><td>\(escapeHTML(group.matchTier))</td><td>\(group.similarityPercent)%</td><td>\(escapeHTML(item.disposition.rawValue))</td><td>\(escapeHTML(item.filename))</td><td>\(escapeHTML(item.format))</td><td>\(item.pixelWidth)&times;\(item.pixelHeight)</td><td>\(escapeHTML(sizeText))</td></tr>\n"
+                    html += "<tr class=\"overflow-row\" data-group=\"\(group.groupIndex)\" data-tier=\"\(tierKey)\" data-search=\"\(escapeHTML(searchBlob))\"><td>#\(group.groupIndex)</td><td>\(escapeHTML(group.matchTier))</td><td>\(group.similarityPercent)%</td><td>\(escapeHTML(item.disposition.rawValue))</td><td>\(escapeHTML(item.filename))</td><td>\(escapeHTML(item.format))</td><td>\(item.pixelWidth)&times;\(item.pixelHeight)</td><td>\(escapeHTML(sizeText))</td><td>\(escapeHTML(item.decisionReason ?? ""))</td></tr>\n"
                 }
             }
             html += "</tbody></table></div></section>\n"
@@ -583,21 +683,58 @@ public enum DuplicateReportExporter {
 
         html += """
           </main>
+          <footer class="report-footer">Generated offline by apple-photos-dedupe (MIT License, independent open-source macOS utility, not affiliated with Apple Inc.). Verify staged albums or Trash before permanent deletion.</footer>
         </div>
+        <dialog class="loupe-modal" id="loupe-dialog" aria-label="Split-wipe optical comparison">
+          <div class="loupe-head">
+            <strong id="loupe-title">Optical Loupe</strong>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <label style="font-family:var(--font-mono);font-size:11px;">Wipe <input type="range" id="loupe-wipe" min="5" max="95" value="50"></label>
+              <button type="button" class="print-btn" id="loupe-blink">Blink</button>
+              <button type="button" class="print-btn" id="loupe-close">Close</button>
+            </div>
+          </div>
+          <div class="loupe-stage" id="loupe-stage">
+            <img id="loupe-cand-img" alt="Candidate proof">
+            <img id="loupe-keep-img" class="loupe-keeper-img" alt="Keeper proof">
+            <div class="loupe-curtain" aria-hidden="true"></div>
+          </div>
+          <div class="loupe-foot">
+            <span id="loupe-reason"></span>
+            <span>Left: Keeper &middot; Right: Candidate</span>
+          </div>
+        </dialog>
         <script>
           (() => {
             let activeTier = "all";
+            const totalGroups = \(report.groups.count);
             const buttons = document.querySelectorAll(".filter-btn");
             const search = document.getElementById("search-input");
             const sheets = document.querySelectorAll("article.group-sheet");
+            const overflowRows = document.querySelectorAll("tr.overflow-row");
+            const overflowSection = document.getElementById("overflow-section");
+            const visibleCountEl = document.getElementById("visible-count");
+            const printBtn = document.getElementById("print-btn");
+
             const apply = () => {
               const q = (search.value || "").trim().toLowerCase();
+              let shown = 0;
               sheets.forEach((el) => {
-                const tierOK = activeTier === "all" || el.dataset.tier === activeTier;
-                const searchOK = !q || (el.dataset.search || "").includes(q);
-                el.hidden = !(tierOK && searchOK);
+                const ok = (activeTier === "all" || el.dataset.tier === activeTier) && (!q || (el.dataset.search || "").includes(q));
+                el.hidden = !ok;
+                if (ok) shown += 1;
               });
+              const matchedOverflow = new Set();
+              overflowRows.forEach((row) => {
+                const ok = (activeTier === "all" || row.dataset.tier === activeTier) && (!q || (row.dataset.search || "").includes(q));
+                row.hidden = !ok;
+                if (ok) matchedOverflow.add(row.dataset.group);
+              });
+              shown += matchedOverflow.size;
+              if (overflowSection) overflowSection.hidden = matchedOverflow.size === 0;
+              if (visibleCountEl) visibleCountEl.textContent = `Showing ${shown} of ${totalGroups}`;
             };
+
             buttons.forEach((btn) => {
               btn.addEventListener("click", () => {
                 activeTier = btn.dataset.tier;
@@ -606,6 +743,56 @@ public enum DuplicateReportExporter {
               });
             });
             search.addEventListener("input", apply);
+            if (printBtn) printBtn.addEventListener("click", () => window.print());
+
+            const dlg = document.getElementById("loupe-dialog");
+            const stage = document.getElementById("loupe-stage");
+            const keepImg = document.getElementById("loupe-keep-img");
+            const candImg = document.getElementById("loupe-cand-img");
+            const titleEl = document.getElementById("loupe-title");
+            const reasonEl = document.getElementById("loupe-reason");
+            const wipeInput = document.getElementById("loupe-wipe");
+            const blinkBtn = document.getElementById("loupe-blink");
+            const closeBtn = document.getElementById("loupe-close");
+            let blinkState = 0;
+
+            document.querySelectorAll(".compare-btn").forEach((btn) => {
+              btn.addEventListener("click", () => {
+                const sheet = btn.closest("article.group-sheet");
+                const frame = btn.closest(".frame");
+                const kImg = sheet ? sheet.querySelector(".frame.keeper .thumb-box img") : null;
+                const cImg = frame ? frame.querySelector(".thumb-box img") : null;
+                if (!kImg || !cImg || !dlg) return;
+                keepImg.src = kImg.src;
+                candImg.src = cImg.src;
+                const kName = (sheet.querySelector(".frame.keeper .fname")?.textContent || "Keeper").trim();
+                const cName = btn.dataset.compareCand || "Candidate";
+                titleEl.textContent = `${kName} vs ${cName}`;
+                reasonEl.textContent = btn.dataset.compareReason || "";
+                blinkState = 0;
+                stage.classList.remove("blink-cand", "blink-keep");
+                wipeInput.value = "50";
+                stage.style.setProperty("--wipe", "50%");
+                dlg.showModal();
+              });
+            });
+
+            if (wipeInput) {
+              wipeInput.addEventListener("input", () => {
+                blinkState = 0;
+                stage.classList.remove("blink-cand", "blink-keep");
+                stage.style.setProperty("--wipe", `${wipeInput.value}%`);
+              });
+            }
+            if (blinkBtn) {
+              blinkBtn.addEventListener("click", () => {
+                blinkState = (blinkState + 1) % 3;
+                stage.classList.remove("blink-cand", "blink-keep");
+                if (blinkState === 1) stage.classList.add("blink-cand");
+                else if (blinkState === 2) stage.classList.add("blink-keep");
+              });
+            }
+            if (closeBtn && dlg) closeBtn.addEventListener("click", () => dlg.close());
           })();
         </script>
         </body>

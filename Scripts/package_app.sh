@@ -115,8 +115,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>
     <key>BuildMachineOSBuild</key><string>${OS_BUILD}</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
-    <key>NSPhotoLibraryUsageDescription</key><string>apple-photos-dedupe scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
-    <key>NSPhotoLibraryAddUsageDescription</key><string>apple-photos-dedupe creates and updates the Review Duplicates album in Apple Photos.</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>${APP_NAME} scans your Photos library locally to find duplicate photos and videos and add candidates to the Review Duplicates album.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key><string>${APP_NAME} creates and updates the Review Duplicates album in Apple Photos.</string>
     <key>BuildTimestamp</key><string>${BUILD_TIMESTAMP}</string>
     <key>GitCommit</key><string>${GIT_COMMIT}</string>
 </dict>

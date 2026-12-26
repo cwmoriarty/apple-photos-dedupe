@@ -974,7 +974,7 @@ struct DedupeEngineFullTests {
         let lines = csvText.split(separator: "\r\n", omittingEmptySubsequences: false)
         // Header + 4 items + trailing empty element after final CRLF
         #expect(lines.count == 6)
-        #expect(lines[0].starts(with: "group_index,group_id,match_tier,similarity_percent,disposition,filename,"))
+        #expect(lines[0].starts(with: "group_index,group_id,match_tier,similarity_percent,disposition,decision_reason,filename,"))
         // Comma and quotes in IMG_001, "copy".HEIC must be RFC-4180 escaped as "IMG_001, ""copy"".HEIC"
         #expect(csvText.contains("\"IMG_001, \"\"copy\"\".HEIC\""))
         // Leading '=' in filename must be neutralized with leading apostrophe so spreadsheets do not execute formulas
@@ -1364,5 +1364,143 @@ struct DedupeEngineFullTests {
             let c92 = BKTreeClusterer.cluster(items: pair, algorithm: .pHash, minSimilarityPercent: 92, matchRotations: false)
             #expect(c92.count == 1 && Set(c92[0].memberIDs) == Set(["base", label]), "Missed 5-bit neighbor for layout \(label)")
         }
+    }
+
+    @Test("HashCacheStore clearAll wipes all persisted rows and allows clean re-insertion")
+    func hashCacheClearAllWipesRowsAndAllowsReinsertion() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("apd-clear-cache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try HashCacheStore(databaseURL: dir.appendingPathComponent("cache.sqlite"))
+        let sig = ImageSignature(pHashes: [0x1234_5678_9ABC_DEF0], dHashes: [0x01], wHashes: [0x02], isCorrupt: false)
+        try await store.upsert(
+            assetID: "clear-me-1",
+            modificationTimestamp: 1000.0,
+            byteSize: 420_000,
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            filename: "IMG_CLEAR.JPG",
+            partialSHA256: "abc",
+            fullSHA256: "def",
+            signature: sig
+        )
+        let before = try await store.loadAll()
+        #expect(before.count == 1)
+
+        try await store.clearAll()
+        let afterClear = try await store.loadAll()
+        #expect(afterClear.isEmpty)
+
+        try await store.upsert(
+            assetID: "clear-me-2",
+            modificationTimestamp: 2000.0,
+            byteSize: 510_000,
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            filename: "IMG_FRESH.JPG",
+            partialSHA256: nil,
+            fullSHA256: nil,
+            signature: sig
+        )
+        let reloaded = try await store.loadAll()
+        #expect(reloaded.count == 1)
+        #expect(reloaded["clear-me-2"]?.filename == "IMG_FRESH.JPG")
+        let st = await store.stats()
+        #expect(st.rowCount == 1)
+        #expect(st.diskBytes > 0)
+    }
+
+    @Test("HashCacheStore invalidates stale SHA-256 when byte_size changes under identical mod_timestamp")
+    func hashCacheInvalidatesStaleSHAOnByteSizeChange() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("apd-size-inv-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try HashCacheStore(databaseURL: dir.appendingPathComponent("cache.sqlite"))
+        let sig1 = ImageSignature(pHashes: [0x1111], dHashes: [0x2222], wHashes: [0x3333], isCorrupt: false)
+        let sig2 = ImageSignature(pHashes: [0x4444], dHashes: [0x5555], wHashes: [0x6666], isCorrupt: false)
+
+        try await store.upsert(
+            assetID: "touch-preserved",
+            modificationTimestamp: 1000.0,
+            byteSize: 100_000,
+            pixelWidth: 1000,
+            pixelHeight: 800,
+            filename: "A.JPG",
+            partialSHA256: "old-partial",
+            fullSHA256: "old-full",
+            signature: sig1
+        )
+        // Re-save with IDENTICAL mod_timestamp but different byte_size and nil fullSHA256: old SHA must be cleared!
+        try await store.upsert(
+            assetID: "touch-preserved",
+            modificationTimestamp: 1000.0,
+            byteSize: 220_000,
+            pixelWidth: 2000,
+            pixelHeight: 1600,
+            filename: "A.JPG",
+            partialSHA256: nil,
+            fullSHA256: nil,
+            signature: sig2
+        )
+
+        let hit = try #require(try await store.lookup(assetID: "touch-preserved", modificationTimestamp: 1000.0, byteSize: 220_000))
+        #expect(hit.fullSHA256 == nil)
+        #expect(hit.partialSHA256 == nil)
+        #expect(hit.pixelWidth == 2000)
+        #expect(hit.signature == sig2)
+    }
+
+    @Test("PerceptualHasher focusSharpnessScore ranks crisp checkerboard edges sharply above smooth low-frequency blur")
+    func focusSharpnessScoreSeparatesSharpFromBlurred() throws {
+        func makeFrame(sharp: Bool) throws -> CGImage {
+            let w = 128, h = 128
+            let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = (y * w + x) * 4
+                    let v: UInt8
+                    if sharp {
+                        v = (((x / 4) + (y / 4)) % 2 == 0) ? 245 : 10
+                    } else {
+                        v = UInt8(120 + (x + y) / 16)
+                    }
+                    buf[i] = v; buf[i + 1] = v; buf[i + 2] = v; buf[i + 3] = 255
+                }
+            }
+            let ctx = try #require(CGContext(
+                data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ))
+            return try #require(ctx.makeImage())
+        }
+
+        let sharpScore = PerceptualHasher.focusSharpnessScore(for: try makeFrame(sharp: true))
+        let blurScore = PerceptualHasher.focusSharpnessScore(for: try makeFrame(sharp: false))
+        #expect(sharpScore > blurScore * 100.0)
+    }
+
+    @Test("Exported CSV includes decision_reason column and HTML contact sheet includes offline Split-Wipe lightbox & tier bar")
+    func exportedCSVAndHTMLIncludeDecisionReasonAndLightbox() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let k = CandidateAsset(id: "k", filename: "K.DNG", pixelWidth: 4000, pixelHeight: 3000, byteSize: 20_000_000, creationDate: baseDate)
+        let c = CandidateAsset(id: "c", filename: "C.JPG", pixelWidth: 2000, pixelHeight: 1500, byteSize: 1_500_000, creationDate: baseDate)
+        let grp = DuplicateGroup(matchTier: .perceptualImage, similarityPercent: 95, assets: [k, c], keeperID: "k", stageIDs: ["c"])
+        let report = DuplicateReportExporter.buildReport(
+            groups: [grp], source: "Local Folder", algorithm: .pHash, similarityThresholdPercent: 92,
+            matchRotations: true, protectFavorites: true, scannedAssetCount: 100
+        )
+        let csv = try #require(String(data: DuplicateReportExporter.encodeCSV(report), encoding: .utf8))
+        #expect(csv.contains("decision_reason"))
+        #expect(csv.contains("Higher format fidelity (RAW over JPEG)"))
+
+        let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let html = try #require(String(data: DuplicateReportExporter.encodeHTML(report, thumbnailsByAssetID: ["k": fakeJPEG, "c": fakeJPEG]), encoding: .utf8))
+        #expect(html.contains("id=\"loupe-dialog\""))
+        #expect(html.contains("Split-Wipe Loupe"))
+        #expect(html.contains("tier-bar-wrap"))
+        #expect(html.contains("Print / PDF"))
     }
 }

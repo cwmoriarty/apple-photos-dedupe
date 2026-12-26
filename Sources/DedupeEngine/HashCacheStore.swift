@@ -73,6 +73,7 @@ public actor HashCacheStore {
     nonisolated(unsafe) private var db: OpaquePointer?
     nonisolated(unsafe) private var lookupStmt: OpaquePointer?
     nonisolated(unsafe) private var upsertStmt: OpaquePointer?
+    private let databaseFileURL: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -110,6 +111,7 @@ public actor HashCacheStore {
 
     public init(databaseURL: URL? = nil) throws {
         let targetURL = try databaseURL ?? Self.defaultDatabaseURL()
+        self.databaseFileURL = targetURL
         try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         var handle: OpaquePointer?
@@ -178,45 +180,61 @@ public actor HashCacheStore {
         )
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(asset_id) DO UPDATE SET
-            byte_size = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.byte_size
-                WHEN excluded.byte_size > 0 THEN excluded.byte_size
-                ELSE asset_hashes.byte_size
-            END,
             pixel_width = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.pixel_width
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.pixel_width
                 WHEN excluded.pixel_width > 0 THEN excluded.pixel_width
                 ELSE asset_hashes.pixel_width
             END,
             pixel_height = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.pixel_height
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.pixel_height
                 WHEN excluded.pixel_height > 0 THEN excluded.pixel_height
                 ELSE asset_hashes.pixel_height
             END,
             duration = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.duration
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.duration
                 WHEN excluded.duration > 0 THEN excluded.duration
                 ELSE asset_hashes.duration
             END,
             filename = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.filename
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.filename
                 ELSE COALESCE(excluded.filename, asset_hashes.filename)
             END,
             uti = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.uti
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.uti
                 ELSE COALESCE(excluded.uti, asset_hashes.uti)
             END,
             partial_sha256 = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.partial_sha256
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.partial_sha256
                 ELSE COALESCE(excluded.partial_sha256, asset_hashes.partial_sha256)
             END,
             full_sha256 = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.full_sha256
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.full_sha256
                 ELSE COALESCE(excluded.full_sha256, asset_hashes.full_sha256)
             END,
             signature_json = CASE
-                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.signature_json
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001
+                  OR (excluded.byte_size > 0 AND asset_hashes.byte_size > 0 AND excluded.byte_size != asset_hashes.byte_size)
+                THEN excluded.signature_json
                 ELSE COALESCE(excluded.signature_json, asset_hashes.signature_json)
+            END,
+            byte_size = CASE
+                WHEN ABS(excluded.mod_timestamp - asset_hashes.mod_timestamp) >= 0.001 THEN excluded.byte_size
+                WHEN excluded.byte_size > 0 THEN excluded.byte_size
+                ELSE asset_hashes.byte_size
             END,
             mod_timestamp = excluded.mod_timestamp;
         """
@@ -478,6 +496,40 @@ public actor HashCacheStore {
             sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
             throw error
         }
+    }
+
+    /// Empties all cached perceptual and cryptographic hashes and reclaims SQLite WAL disk space.
+    public func clearAll() throws {
+        guard let db else { return }
+        if sqlite3_exec(db, "DELETE FROM asset_hashes;", nil, nil, nil) != SQLITE_OK {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        _ = sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+        _ = sqlite3_exec(db, "VACUUM;", nil, nil, nil)
+    }
+
+    /// Returns the persisted row count and combined SQLite + WAL disk footprint in bytes.
+    public func stats() -> (rowCount: Int, diskBytes: Int64) {
+        var rows = 0
+        if let db {
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM asset_hashes;", -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    rows = Int(sqlite3_column_int64(stmt, 0))
+                }
+                sqlite3_finalize(stmt)
+            }
+        }
+        var totalBytes: Int64 = 0
+        for suffix in ["", "-wal", "-shm"] {
+            let path = databaseFileURL.path + suffix
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+               let size = attrs[.size] as? NSNumber
+            {
+                totalBytes += size.int64Value
+            }
+        }
+        return (rows, totalBytes)
     }
 
     private func executeSingleUpsert(_ entry: CacheUpsertEntry) throws {

@@ -29,8 +29,9 @@ public enum BKTreeClusterer {
         let h1: UInt64
         let h2: UInt64
         let h3: UInt64
-        let rotCount: Int
-        var memberIndices: [Int]
+        let rotCount: Int32
+        var headMember: Int32
+        var memberCount: Int32
     }
 
     private struct BlockSpec {
@@ -132,11 +133,13 @@ public enum BKTreeClusterer {
         }
         let maxDist = computedMaxDist
 
-        // 1. Collapse identical signatures into unique nodes using inline SIMD4<UInt64> values (zero heap arrays).
+        // 1. Collapse identical signatures into pure-POD unique nodes backed by a flat linked-list
+        //    (eliminates 400k per-node [Int] heap allocations and ARC traffic across parallel MIH workers).
         var nodeIndexByKey: [UniqueHashKey: Int] = [:]
         nodeIndexByKey.reserveCapacity(validItems.count)
         var nodes: [UniqueNode] = []
         nodes.reserveCapacity(validItems.count)
+        var nextMember = [Int32](repeating: -1, count: validItems.count)
 
         for (idx, item) in validItems.enumerated() {
             let (tuple, count) = item.sig.hashTuple(for: algorithm)
@@ -149,7 +152,9 @@ public enum BKTreeClusterer {
             let key = UniqueHashKey(h0: h0, h1: h1, h2: h2, h3: h3)
 
             if let existing = nodeIndexByKey[key] {
-                nodes[existing].memberIndices.append(idx)
+                nextMember[idx] = nodes[existing].headMember
+                nodes[existing].headMember = Int32(idx)
+                nodes[existing].memberCount &+= 1
             } else {
                 nodeIndexByKey[key] = nodes.count
                 nodes.append(UniqueNode(
@@ -157,8 +162,9 @@ public enum BKTreeClusterer {
                     h1: h1,
                     h2: h2,
                     h3: h3,
-                    rotCount: useRot ? min(4, count) : 1,
-                    memberIndices: [idx]
+                    rotCount: Int32(useRot ? min(4, count) : 1),
+                    headMember: Int32(idx),
+                    memberCount: 1
                 ))
             }
         }
@@ -171,6 +177,7 @@ public enum BKTreeClusterer {
             return clusterExactUniqueNodes(
                 validItems: validItems,
                 nodes: nodes,
+                nextMember: nextMember,
                 matchRotations: matchRotations
             )
         }
@@ -296,7 +303,7 @@ public enum BKTreeClusterer {
                                             }
                                         }
 
-                                        let rotCount = node.rotCount
+                                        let rotCount = Int(node.rotCount)
                                         // Pass 0: Probe all 0-error exact block matches across all rotations & tables first
                                         // so close duplicates (1-3 bits) are always prioritized before looser 1-bit/2-bit probes.
                                         var rotIdx = 0
@@ -453,6 +460,7 @@ public enum BKTreeClusterer {
         return partitionUniqueNodesIntoStarClusters(
             validItems: validItems,
             nodes: nodes,
+            nextMember: nextMember,
             adjacency: adjacency
         )
     }
@@ -519,6 +527,7 @@ public enum BKTreeClusterer {
     private static func clusterExactUniqueNodes(
         validItems: [(id: String, sig: ImageSignature)],
         nodes: [UniqueNode],
+        nextMember: [Int32],
         matchRotations: Bool
     ) -> [SignatureCluster] {
         var byH0: [UInt64: [Int]] = [:]
@@ -529,7 +538,7 @@ public enum BKTreeClusterer {
 
         var adjacency: [Int: [Int: Int]] = [:]
         for (u, node) in nodes.enumerated() {
-            let rotCount = matchRotations ? node.rotCount : 1
+            let rotCount = matchRotations ? Int(node.rotCount) : 1
             for r in 0..<rotCount {
                 let h: UInt64
                 switch r {
@@ -550,8 +559,23 @@ public enum BKTreeClusterer {
         return partitionUniqueNodesIntoStarClusters(
             validItems: validItems,
             nodes: nodes,
+            nextMember: nextMember,
             adjacency: adjacency
         )
+    }
+
+    @inline(__always)
+    private static func appendNodeIDs(
+        _ node: UniqueNode,
+        validItems: [(id: String, sig: ImageSignature)],
+        nextMember: [Int32],
+        into out: inout [String]
+    ) {
+        var cur = Int(node.headMember)
+        while cur >= 0 {
+            out.append(validItems[cur].id)
+            cur = Int(nextMember[cur])
+        }
     }
 
     /// Splits connected components of unique signature nodes using medoid/star pivots,
@@ -559,6 +583,7 @@ public enum BKTreeClusterer {
     private static func partitionUniqueNodesIntoStarClusters(
         validItems: [(id: String, sig: ImageSignature)],
         nodes: [UniqueNode],
+        nextMember: [Int32],
         adjacency: [Int: [Int: Int]]
     ) -> [SignatureCluster] {
         let n = nodes.count
@@ -569,9 +594,12 @@ public enum BKTreeClusterer {
         var clusters: [SignatureCluster] = []
 
         // 1. Singleton unique nodes with 2+ identical items (e.g. 5,000 identical images) emit directly in O(1).
-        for u in 0..<n where nodes[u].memberIndices.count >= 2 && adjacency[u] == nil {
+        for u in 0..<n where nodes[u].memberCount >= 2 && adjacency[u] == nil {
+            var ids: [String] = []
+            ids.reserveCapacity(Int(nodes[u].memberCount))
+            appendNodeIDs(nodes[u], validItems: validItems, nextMember: nextMember, into: &ids)
             clusters.append(SignatureCluster(
-                memberIDs: nodes[u].memberIndices.map { validItems[$0].id },
+                memberIDs: ids,
                 similarityPercent: 100
             ))
         }
@@ -601,9 +629,9 @@ public enum BKTreeClusterer {
                 assigned.insert(a)
                 assigned.insert(b)
                 var ids: [String] = []
-                ids.reserveCapacity(nodes[a].memberIndices.count + nodes[b].memberIndices.count)
-                for idx in nodes[a].memberIndices { ids.append(validItems[idx].id) }
-                for idx in nodes[b].memberIndices { ids.append(validItems[idx].id) }
+                ids.reserveCapacity(Int(nodes[a].memberCount + nodes[b].memberCount))
+                appendNodeIDs(nodes[a], validItems: validItems, nextMember: nextMember, into: &ids)
+                appendNodeIDs(nodes[b], validItems: validItems, nextMember: nextMember, into: &ids)
                 clusters.append(SignatureCluster(memberIDs: ids, similarityPercent: sim))
                 continue
             }
@@ -619,7 +647,7 @@ public enum BKTreeClusterer {
                     var simSum = 0
                     if let neighbors = adjacency[u] {
                         for (v, sim) in neighbors where !assigned.contains(v) {
-                            deg += nodes[v].memberIndices.count
+                            deg += Int(nodes[v].memberCount)
                             simSum += sim
                         }
                     }
@@ -635,9 +663,12 @@ public enum BKTreeClusterer {
                 if bestWeightDegree == 0 {
                     for u in remaining where !assigned.contains(u) {
                         assigned.insert(u)
-                        if nodes[u].memberIndices.count >= 2 {
+                        if nodes[u].memberCount >= 2 {
+                            var ids: [String] = []
+                            ids.reserveCapacity(Int(nodes[u].memberCount))
+                            appendNodeIDs(nodes[u], validItems: validItems, nextMember: nextMember, into: &ids)
                             clusters.append(SignatureCluster(
-                                memberIDs: nodes[u].memberIndices.map { validItems[$0].id },
+                                memberIDs: ids,
                                 similarityPercent: 100
                             ))
                         }
@@ -646,15 +677,15 @@ public enum BKTreeClusterer {
                 }
 
                 assigned.insert(bestPivot)
-                var ids: [String] = nodes[bestPivot].memberIndices.map { validItems[$0].id }
+                var ids: [String] = []
+                ids.reserveCapacity(Int(nodes[bestPivot].memberCount) + 4)
+                appendNodeIDs(nodes[bestPivot], validItems: validItems, nextMember: nextMember, into: &ids)
                 var minDirectSim = 100
 
                 if let pivotNeighbors = adjacency[bestPivot] {
                     for (v, sim) in pivotNeighbors.sorted(by: { $0.key < $1.key }) where !assigned.contains(v) {
                         assigned.insert(v)
-                        for idx in nodes[v].memberIndices {
-                            ids.append(validItems[idx].id)
-                        }
+                        appendNodeIDs(nodes[v], validItems: validItems, nextMember: nextMember, into: &ids)
                         if sim < minDirectSim {
                             minDirectSim = sim
                         }
@@ -716,8 +747,9 @@ public enum BKTreeClusterer {
         var nodes: [UniqueNode] = []
         nodes.reserveCapacity(n)
         for i in 0..<n {
-            nodes.append(UniqueNode(h0: 0, h1: 0, h2: 0, h3: 0, rotCount: 1, memberIndices: [i]))
+            nodes.append(UniqueNode(h0: 0, h1: 0, h2: 0, h3: 0, rotCount: 1, headMember: Int32(i), memberCount: 1))
         }
+        let nextMember = [Int32](repeating: -1, count: n)
 
         final class PairBuckets: @unchecked Sendable {
             var buckets: [[Edge]]
@@ -768,7 +800,7 @@ public enum BKTreeClusterer {
                     adjacency[v, default: [:]][u] = sim
                 }
             }
-            return partitionUniqueNodesIntoStarClusters(validItems: items, nodes: nodes, adjacency: adjacency)
+            return partitionUniqueNodesIntoStarClusters(validItems: items, nodes: nodes, nextMember: nextMember, adjacency: adjacency)
         }
 
         // For large Vision libraries (> 2,500 items), compute 6 independent 12-bit spherical LSH bands (72 hyperplanes),
@@ -882,7 +914,7 @@ public enum BKTreeClusterer {
                 }
             }
         }
-        return partitionUniqueNodesIntoStarClusters(validItems: items, nodes: nodes, adjacency: adjacency)
+        return partitionUniqueNodesIntoStarClusters(validItems: items, nodes: nodes, nextMember: nextMember, adjacency: adjacency)
     }
 
     @inline(__always)
@@ -1161,9 +1193,10 @@ public enum BKTreeClusterer {
         var nodes: [UniqueNode] = []
         nodes.reserveCapacity(n)
         for i in 0..<n {
-            nodes.append(UniqueNode(h0: 0, h1: 0, h2: 0, h3: 0, rotCount: 1, memberIndices: [i]))
+            nodes.append(UniqueNode(h0: 0, h1: 0, h2: 0, h3: 0, rotCount: 1, headMember: Int32(i), memberCount: 1))
         }
+        let nextMember = [Int32](repeating: -1, count: n)
         let validPairs = valid.map { ($0.id, $0.sig) }
-        return partitionUniqueNodesIntoStarClusters(validItems: validPairs, nodes: nodes, adjacency: adjacency)
+        return partitionUniqueNodesIntoStarClusters(validItems: validPairs, nodes: nodes, nextMember: nextMember, adjacency: adjacency)
     }
 }

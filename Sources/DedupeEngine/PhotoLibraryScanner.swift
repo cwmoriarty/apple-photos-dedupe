@@ -56,6 +56,84 @@ public actor PhotoLibraryScanner {
         self.cacheStore = cacheStore ?? (try? HashCacheStore())
     }
 
+    /// Clears all persisted local perceptual and cryptographic hashes from the SQLite cache.
+    public func clearCache() async throws {
+        try await cacheStore?.clearAll()
+    }
+
+    /// Returns persisted row count and SQLite disk footprint for UI transparency.
+    public func cacheStats() async -> (rowCount: Int, diskBytes: Int64) {
+        guard let cacheStore else { return (0, 0) }
+        return await cacheStore.stats()
+    }
+
+    /// Hydrates real PHAssetResource filenames, UTIs, and Live Photo flags for any Apple Photos records
+    /// that became clustered after a live slider/threshold change and still carry placeholder names.
+    public func hydratePhotoKitMetadata(
+        for records: [ScannedItemRecord],
+        targetAssetIDs: Set<String>
+    ) async -> [String: (filename: String, uti: String?, mediaKind: AssetMediaKind)] {
+        guard !targetAssetIDs.isEmpty else { return [:] }
+        var recordByID: [String: ScannedItemRecord] = [:]
+        recordByID.reserveCapacity(targetAssetIDs.count)
+        for rec in records where targetAssetIDs.contains(rec.asset.id) {
+            recordByID[rec.asset.id] = rec
+        }
+        let idArray = Array(recordByID.keys)
+        guard !idArray.isEmpty else { return [:] }
+
+        var hydrated: [String: (filename: String, uti: String?, mediaKind: AssetMediaKind)] = [:]
+        hydrated.reserveCapacity(idArray.count)
+        var upserts: [CacheUpsertEntry] = []
+        upserts.reserveCapacity(min(500, idArray.count))
+
+        var chunkStart = 0
+        while chunkStart < idArray.count {
+            if Task.isCancelled { break }
+            let chunkEnd = min(idArray.count, chunkStart + 500)
+            let slice = Array(idArray[chunkStart..<chunkEnd])
+            autoreleasepool {
+                let fetched = PHAsset.fetchAssets(withLocalIdentifiers: slice, options: nil)
+                fetched.enumerateObjects { asset, _, _ in
+                    let id = asset.localIdentifier
+                    guard let rec = recordByID[id] else { return }
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    let primary = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first
+                    let realName = primary?.originalFilename ?? rec.asset.filename
+                    let realUTI = primary?.uniformTypeIdentifier
+                    var mediaKind = rec.asset.mediaKind
+                    if mediaKind != .video && resources.contains(where: { $0.type == .pairedVideo }) {
+                        mediaKind = .livePhoto
+                    }
+                    hydrated[id] = (realName, realUTI, mediaKind)
+                    let modTS = (rec.asset.modificationDate ?? rec.asset.creationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970
+                    upserts.append(CacheUpsertEntry(
+                        assetID: id,
+                        modificationTimestamp: modTS,
+                        byteSize: rec.asset.byteSize,
+                        pixelWidth: rec.asset.pixelWidth,
+                        pixelHeight: rec.asset.pixelHeight,
+                        duration: rec.asset.duration,
+                        filename: realName,
+                        uti: realUTI,
+                        partialSHA256: nil,
+                        fullSHA256: rec.exactSHA256,
+                        signature: rec.signature
+                    ))
+                }
+            }
+            if upserts.count >= 500 {
+                try? await cacheStore?.upsertBatch(upserts)
+                upserts.removeAll(keepingCapacity: true)
+            }
+            chunkStart = chunkEnd
+        }
+        if !upserts.isEmpty {
+            try? await cacheStore?.upsertBatch(upserts)
+        }
+        return hydrated
+    }
+
     // MARK: - Re-cluster cached records on UI slider/picker changes
 
     public nonisolated static func recluster(
@@ -952,28 +1030,44 @@ public actor PhotoLibraryScanner {
 
             let preheatWindow = 128
             var lastPreheatedEnd = 0
+            var cachedWindows: [(endCursor: Int, assets: [PHAsset])] = []
             func advancePreheat(from cursor: Int) {
-                guard !needVision, cursor >= lastPreheatedEnd else { return }
-                let nextEnd = min(missCount, cursor + preheatWindow)
-                var batch: [PHAsset] = []
-                batch.reserveCapacity(nextEnd - cursor)
-                autoreleasepool {
-                    for i in cursor..<nextEnd {
-                        let a = fetchResult.object(at: missesSnapshot[i].fetchIndex)
-                        if a.mediaType == .image {
-                            batch.append(a)
-                        }
-                    }
-                }
-                if !batch.isEmpty {
-                    cachingManager.manager.startCachingImages(
-                        for: batch,
+                guard !needVision else { return }
+                // Evict finished prefetch windows so 400k+ cold scans stay bounded to ~256 cached thumbnails.
+                while let oldest = cachedWindows.first, oldest.endCursor <= cursor {
+                    cachingManager.manager.stopCachingImages(
+                        for: oldest.assets,
                         targetSize: fastTargetSize,
                         contentMode: .aspectFit,
                         options: fastPreheatOpts
                     )
+                    cachedWindows.removeFirst()
                 }
-                lastPreheatedEnd = nextEnd
+                // Keep one full window preheated ahead of the dispatch cursor.
+                while lastPreheatedEnd < min(missCount, cursor + preheatWindow * 2) {
+                    let start = lastPreheatedEnd
+                    let nextEnd = min(missCount, start + preheatWindow)
+                    var batch: [PHAsset] = []
+                    batch.reserveCapacity(nextEnd - start)
+                    autoreleasepool {
+                        for i in start..<nextEnd {
+                            let a = fetchResult.object(at: missesSnapshot[i].fetchIndex)
+                            if a.mediaType == .image {
+                                batch.append(a)
+                            }
+                        }
+                    }
+                    if !batch.isEmpty {
+                        cachingManager.manager.startCachingImages(
+                            for: batch,
+                            targetSize: fastTargetSize,
+                            contentMode: .aspectFit,
+                            options: fastPreheatOpts
+                        )
+                        cachedWindows.append((endCursor: nextEnd, assets: batch))
+                    }
+                    lastPreheatedEnd = nextEnd
+                }
             }
 
             defer {
@@ -1095,7 +1189,7 @@ public actor PhotoLibraryScanner {
                     throttle.emit(phase: "Scanning Apple Photos…", completed: completed, total: total)
 
                     if nextMiss < missCount {
-                        if nextMiss >= lastPreheatedEnd {
+                        if (nextMiss & 0x3F) == 0 {
                             advancePreheat(from: nextMiss)
                         }
                         enqueuePhoto(missesSnapshot[nextMiss])

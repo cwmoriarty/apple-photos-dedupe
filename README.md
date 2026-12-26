@@ -19,10 +19,10 @@ brew install --cask cwmoriarty/tap/apple-photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`apple-photos-dedupe-1.1.0.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
-2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow Photos access when macOS asks.
-3. Inspect archival contact sheets side by side (filtering by **All / Exact / Visual / Video / Unstaged**, adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for the 4-mode **Optical Loupe** with **Side-by-Side**, **Split Wipe**, **Blink (`B`)**, and **4× Pixel Diff (`D`)**, `K` or `⌘K` to **Skip**, `S` or `⌘↩` to **Stage**, `[` / `]` to step sheets, or `⌥⌘E` / `⌘E` / `⇧⌘E` to export an offline **HTML Contact Sheet**, JSON, or CSV audit report), then click **Stage to Album**.
-4. Open **Apple Photos**, inspect the **Review Duplicates** album, and delete staged copies whenever you are ready.
+1. Download **`apple-photos-dedupe-1.2.0.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow **Full Access** when macOS asks (or drag any local folder directly onto the window to scan files on disk).
+3. Inspect archival contact sheets side by side (filtering by **All / Exact / Visual / Video / Unstaged**, searching by filename, adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for the 4-mode **Optical Loupe** with **Side-by-Side**, **Split Wipe**, **Blink (`B`)**, **4× Pixel Diff (`D`)**, live **Focus Sharpness** comparison, and **3-Keyframe Video Filmstrips**, `K` or `⌘K` to **Skip**, `S` or `⌘↩` to **Stage**, `[` / `]` to step sheets, or `⌥⌘E` / `⌘E` / `⇧⌘E` to export an offline interactive **HTML Contact Sheet** with built-in Split-Wipe lightbox, JSON, or CSV audit report), then click **Stage to Album** (with 1-click **Undo** in the status banner).
+4. Open **Apple Photos**, inspect the **Review Duplicates** album, select the staged copies, and press **`⌘⌫` (Command-Delete)** to move them to **Recently Deleted** (pressing plain `Delete` inside a Photos album only removes them from the album). You can also reset the local hash database anytime from **File > Clear Local Hash Cache…**.
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
 
@@ -103,7 +103,7 @@ $$k = \left\lfloor \frac{r}{m} \right\rfloor \text{ bits}$$
 - For $r \le 3$ ($95\%\text{–}100\%$): $k = 0$ (`4` direct array lookups per hash).
 - For $4 \le r \le 7$ ($89\%\text{–}94\%$): $k = 1$. After probing all $m$ tables at `0` errors, the **Norouzi–Punjani–Fleet exact substring lemma** bounds the final `1`-error pass to only $q = r - m k + 1$ tables (`1` table at `94%` / $r = 4$ — `75%` fewer Pass-1 probes; `2` tables at `92%` / $r = 5$ — `50%` fewer Pass-1 probes) with zero loss of recall.
 
-Because all $m$ CSR tables are built concurrently across CPU cores and each parallel query worker uses a `36 KB` L1-resident open-addressed neighbor table plus sparse adjacency limited to matched nodes, `400,000` items cluster in under `0.5` seconds at `92%` with `90°` rotations. For `Apple Vision` libraries larger than `2,500` items, a static precomputed `72 × 64` Rademacher projection table feeds `6` independent `12`-bit LSH band tables with `1`-bit multi-probe before verifying exact `vDSP_dotpr` cosine similarity.
+Because all $m$ CSR tables are built concurrently across CPU cores, identical hashes collapse into pure-POD nodes backed by a flat linked-list (zero per-node heap allocations), and each parallel query worker uses a `36 KB` L1-resident open-addressed neighbor table plus sparse adjacency limited to matched nodes, `400,000` items cluster in under `0.3` seconds at `92%` with `90°` rotations. For `Apple Vision` libraries larger than `2,500` items, a static precomputed `72 × 64` Rademacher projection table feeds `6` independent `12`-bit LSH band tables with `1`-bit multi-probe before verifying exact `vDSP_dotpr` cosine similarity.
 
 #### Star-Pivot Graph Partitioning vs. Single-Linkage `Union-Find`
 
@@ -120,7 +120,7 @@ Every non-pivot item in a cluster is guaranteed to be within the threshold direc
 Decoding entire video streams in software is prohibitively expensive. Tier 3 exploits container metadata and `VideoToolbox` hardware decode:
 
 1. **Duration-sorted sliding window and star-pivot medoids ($O(V \log V + K)$)**: Videos are packed into flat unboxed `UInt64` register structs sorted by duration $T$ ascending, and parallel sliding-window workers break inner scans as soon as $T_B > \max(T_A + 1.5\text{ s}, \, T_A / 0.92)$. Candidate edges pass through the same star-pivot medoid partitioner as images so a shorter borderline clip cannot steal a higher-resolution duplicate pair.
-2. **Normalized keyframe sampling**: `AVAssetImageGenerator` extracts orientation-corrected `512 px` frames at $t \in \{0.15T, \, 0.50T, \, 0.85T\}$ (deliberately avoiding $t = 0$, which is often a black fade-in frame) and computes all four dihedral `64`-bit `pHash` values per frame.
+2. **Normalized keyframe sampling**: `AVAssetImageGenerator` uses proportional IDR keyframe tolerances (`min(0.5 s, 0.08T)`) and `128 px` hardware decode to sample orientation-corrected frames at $t \in \{0.15T, \, 0.50T, \, 0.85T\}$ (deliberately avoiding $t = 0$, which is often a black fade-in frame) and computes all four dihedral `64`-bit `pHash` values per frame.
 3. **Whole-clip rotational alignment**: Similarity averages bit agreement across all `192` bits (`3 × 64`) while enforcing a **single consistent rotation** $r \in C_4$ across all three timestamps so frame 1 at `90°` cannot spuriously combine with frame 2 at `270°`.
 
 ### 5. Deterministic Total-Order Keeper Election (`KeepPolicy`)
@@ -134,7 +134,7 @@ $$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text
 
 ### 6. Systems Concurrency and SQLite WAL Persistence
 
-- **Streaming catalog & deferred XPC hydration**: `PhotoLibraryScanner` streams `PHFetchResult` in `1,000`-item `autoreleasepool` batches (resolving warm SQLite cache hits synchronously with zero retained `PHAsset` objects and zero spawned `Task` overhead), prefetches cold items in `128`-item `PHCachingImageManager` windows across up to `24` concurrent workers, and defers `PHAssetResource` metadata calls strictly to assets that land inside duplicate groups (~`95%` fewer `photolibraryd` XPC calls). UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
+- **Streaming catalog & bounded prefetch**: `PhotoLibraryScanner` streams `PHFetchResult` in `1,000`-item `autoreleasepool` batches (resolving warm SQLite cache hits synchronously with zero retained `PHAsset` objects and zero spawned `Task` overhead), maintains a rolling `128`-item `PHCachingImageManager` prefetch window that evicts finished batches to keep memory flat across `400k+` cold scans, defers `PHAssetResource` metadata calls strictly to matched duplicate clusters (~`95%` fewer `photolibraryd` XPC calls), and hydrates exact sizes and `SHA-256` verification asynchronously in the background after scan results appear. UI progress events pass through a lock-guarded `45 ms` monotonic-clock throttle (~`22 Hz`) to avoid flooding `@MainActor`.
 - **Zero-copy SQLite WAL & compact binary signatures (`HashCacheStore`)**: Persistent actor wrapping `SQLite3` in `WAL` mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; sqlite3_busy_timeout(5000)`) with single-query bulk startup loading (`loadAll()`), direct raw-pointer `APD1` binary decoding into inline `SIMD4<UInt64>` signatures (zero intermediate `Data` or `[UInt64]` heap allocations, transparent legacy JSON fallback), pre-compiled `sqlite3_stmt` handles, and `500`-row `BEGIN IMMEDIATE ... COMMIT` batch writes. Cache updates clear stale `SHA-256` and `byte_size` columns whenever `mod_timestamp` changes and ignore `.corrupt` or `.skippedICloud` sentinels so transient cloud misses never poison future scans.
 
 ## Privacy and Security
@@ -145,6 +145,8 @@ $$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text
 
 See [SPEC.md](SPEC.md) for architecture details.
 
-## License
+## License & Legal Notice
 
-MIT License. See [LICENSE](LICENSE).
+MIT License (provided "AS IS", without warranty of any kind). Keep regular backups of your photo library before deleting staged items inside Apple Photos or emptying macOS Trash. See [LICENSE](LICENSE).
+
+apple-photos-dedupe is an independent open-source utility and is not affiliated with, sponsored by, or endorsed by Apple Inc. Apple, Apple Photos, macOS, and iCloud are trademarks of Apple Inc.

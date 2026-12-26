@@ -122,26 +122,43 @@ final class ScanViewModel {
 
     var filterMode: GroupFilterMode = .all {
         didSet {
-            if let cur = selectedGroupID,
-               !visibleGroups.contains(where: { $0.id == cur })
-            {
-                selectedGroupID = visibleGroups.first?.id
-            }
+            ensureSelectionVisible()
+        }
+    }
+
+    var searchQuery: String = "" {
+        didSet {
+            ensureSelectionVisible()
+        }
+    }
+
+    private func ensureSelectionVisible() {
+        let rows = visibleGroups
+        if let cur = selectedGroupID, !rows.contains(where: { $0.id == cur }) {
+            selectedGroupID = rows.first?.id
+        } else if selectedGroupID == nil {
+            selectedGroupID = rows.first?.id
         }
     }
 
     var visibleGroups: [DuplicateGroup] {
+        let tierFiltered: [DuplicateGroup]
         switch filterMode {
         case .all:
-            return groups
+            tierFiltered = groups
         case .exact:
-            return groups.filter { $0.matchTier == .exactSHA256 }
+            tierFiltered = groups.filter { $0.matchTier == .exactSHA256 }
         case .visual:
-            return groups.filter { $0.matchTier == .perceptualImage }
+            tierFiltered = groups.filter { $0.matchTier == .perceptualImage }
         case .video:
-            return groups.filter { $0.matchTier == .videoKeyframes }
+            tierFiltered = groups.filter { $0.matchTier == .videoKeyframes }
         case .unstaged:
-            return groups.filter { !stageableAssets(for: $0).isEmpty }
+            tierFiltered = groups.filter { !stageableAssets(for: $0).isEmpty }
+        }
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return tierFiltered }
+        return tierFiltered.filter { grp in
+            grp.assets.contains { $0.filename.localizedCaseInsensitiveContains(trimmed) }
         }
     }
 
@@ -178,12 +195,22 @@ final class ScanViewModel {
     private(set) var excludedAssetIDs: Set<String> = []
     /// Stores asset IDs already staged to "Review Duplicates" in the current Apple Photos session.
     private(set) var stagedAssetIDs: Set<String> = []
+    /// Stores the most recent Apple Photos staging batch so the user can reverse it in one click.
+    private(set) var lastStagedAssetIDs: [String] = []
+
+    var canUndoLastStage: Bool {
+        sourceMode == .photosLibrary && !lastStagedAssetIDs.isEmpty && !isStaging
+    }
 
     var statusBanner: String?
     var errorMessage: String?
     var photosAccessDenied = false
+    private(set) var isLimitedPhotosAccess = false
+    private(set) var isBackgroundEnriching = false
+    var cacheStatsSummary = "Deletes cached local perceptual hashes on disk. Photos and albums are untouched."
     var loupeCandidate: CandidateAsset?
     var confirmTrashSelectedGroup = false
+    var confirmClearCache = false
     private(set) var isModalPanelOpen = false
 
     private var selectedAnchorAssetID: String?
@@ -194,6 +221,8 @@ final class ScanViewModel {
     private var scanTask: Task<Void, Never>?
     private var reclusterTask: Task<Void, Never>?
     private var enrichGroupTask: Task<Void, Never>?
+    private var backgroundEnrichTask: Task<Void, Never>?
+    private var metadataHydrateTask: Task<Void, Never>?
     private let scanner = PhotoLibraryScanner()
     private let stager = PhotoAlbumStager()
     private let thumbnailCache: NSCache<NSString, NSImage> = {
@@ -474,22 +503,25 @@ final class ScanViewModel {
 
         let report = buildCurrentExportReport()
         if format == .html {
-            let groupsSnapshot = Array(groups.prefix(120))
+            let groupsSnapshot = Array(groups.prefix(250))
+            let folderURLSnapshot = selectedFolderURL
+            let allowNetSnapshot = allowICloudDownloads
             isExporting = true
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.isExporting = false }
-                var thumbs: [String: Data] = [:]
-                thumbs.reserveCapacity(groupsSnapshot.count * 2)
+                var uniqueAssets: [CandidateAsset] = []
+                var seenIDs = Set<String>()
                 for grp in groupsSnapshot {
-                    for asset in grp.assets where thumbs[asset.id] == nil {
-                        if let img = await self.thumbnail(for: asset, targetPixelSize: 320),
-                           let jpeg = Self.encodeJPEGThumbnail(img, quality: 0.78)
-                        {
-                            thumbs[asset.id] = jpeg
-                        }
+                    for asset in grp.assets where seenIDs.insert(asset.id).inserted {
+                        uniqueAssets.append(asset)
                     }
                 }
+                let thumbs = await Self.generateExportThumbnails(
+                    assets: uniqueAssets,
+                    folderURL: folderURLSnapshot,
+                    allowNetworkAccess: allowNetSnapshot
+                )
                 let htmlData = await Task.detached(priority: .userInitiated) {
                     DuplicateReportExporter.encodeHTML(report, thumbnailsByAssetID: thumbs)
                 }.value
@@ -520,6 +552,77 @@ final class ScanViewModel {
         }
     }
 
+    private nonisolated static func generateExportThumbnails(
+        assets: [CandidateAsset],
+        folderURL: URL?,
+        allowNetworkAccess: Bool
+    ) async -> [String: Data] {
+        var thumbs: [String: Data] = [:]
+        thumbs.reserveCapacity(assets.count)
+        let batchSize = 8
+        var cursor = 0
+        while cursor < assets.count {
+            let end = min(assets.count, cursor + batchSize)
+            let slice = Array(assets[cursor..<end])
+            await withTaskGroup(of: (String, Data?).self) { tg in
+                for asset in slice {
+                    tg.addTask {
+                        let img: NSImage?
+                        if let fileURL = asset.localFileURL {
+                            img = await Self.fetchFileThumbnail(at: fileURL, folderURL: folderURL, maxPixelSize: 360)
+                        } else {
+                            img = await Self.fetchPhotoKitThumbnail(
+                                localIdentifier: asset.id,
+                                targetPixelSize: 360,
+                                allowNetworkAccess: allowNetworkAccess
+                            )
+                        }
+                        guard let img else { return (asset.id, nil) }
+                        return (asset.id, Self.encodeJPEGThumbnail(img, quality: 0.80))
+                    }
+                }
+                for await (id, data) in tg {
+                    if let data { thumbs[id] = data }
+                }
+            }
+            cursor = end
+        }
+        return thumbs
+    }
+
+    private nonisolated static func fetchFileThumbnail(at url: URL, folderURL: URL?, maxPixelSize: Int) async -> NSImage? {
+        let didAccess = folderURL?.startAccessingSecurityScopedResource() ?? false
+        defer {
+            if didAccess { folderURL?.stopAccessingSecurityScopedResource() }
+        }
+        let ext = url.pathExtension.lowercased()
+        if ["mov", "mp4", "m4v"].contains(ext) {
+            let av = AVURLAsset(url: url)
+            let gen = AVAssetImageGenerator(asset: av)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+            let durCM = (try? await av.load(.duration)) ?? .zero
+            let durSec = max(0, CMTimeGetSeconds(durCM))
+            let sampleTime = durSec.isFinite && durSec > 0.1
+                ? CMTime(seconds: min(0.5, durSec * 0.15), preferredTimescale: 600)
+                : .zero
+            if let (cg, _) = try? await gen.image(at: sampleTime) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            return nil
+        }
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
     private nonisolated static func encodeJPEGThumbnail(_ image: NSImage, quality: CGFloat) -> Data? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
         let rep = NSBitmapImageRep(cgImage: cg)
@@ -545,6 +648,105 @@ final class ScanViewModel {
         }.value
     }
 
+    /// Computes Laplacian optical focus-sharpness scores for keeper vs. candidate in the Optical Loupe.
+    func loupeSharpness(keeper: CandidateAsset, candidate: CandidateAsset) async -> (keeper: Double, candidate: Double)? {
+        async let keeperImg = thumbnail(for: keeper, targetPixelSize: 1200)
+        async let candImg = thumbnail(for: candidate, targetPixelSize: 1200)
+        guard let kNS = await keeperImg,
+              let cNS = await candImg,
+              let kCG = kNS.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let cCG = cNS.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else {
+            return nil
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let kScore = PerceptualHasher.focusSharpnessScore(for: kCG, maxDimension: 512)
+            let cScore = PerceptualHasher.focusSharpnessScore(for: cCG, maxDimension: 512)
+            return (kScore, cScore)
+        }.value
+    }
+
+    /// Extracts 3 normalized timeline keyframes (15%, 50%, 85%) for video comparison in the Optical Loupe.
+    func videoPreviewFrames(for asset: CandidateAsset) async -> [NSImage] {
+        guard asset.mediaKind == .video else { return [] }
+        if let fileURL = asset.localFileURL {
+            let folderURL = selectedFolderURL
+            return await Task.detached(priority: .userInitiated) {
+                let didAccess = folderURL?.startAccessingSecurityScopedResource() ?? false
+                defer { if didAccess { folderURL?.stopAccessingSecurityScopedResource() } }
+                let av = AVURLAsset(url: fileURL)
+                let cgs = await VideoKeyframeHasher.extractPreviewFrames(for: av, maxDimension: 360)
+                return cgs.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            }.value
+        }
+        let allowNet = allowICloudDownloads
+        let localID = asset.id
+        return await Task.detached(priority: .userInitiated) {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+            guard let phAsset = fetched.firstObject else { return [] }
+            let opts = PHVideoRequestOptions()
+            opts.deliveryMode = .mediumQualityFormat
+            opts.isNetworkAccessAllowed = allowNet
+            final class Box: @unchecked Sendable { var asset: AVAsset? }
+            let avAsset: AVAsset? = await withCheckedContinuation { cont in
+                let box = Box()
+                PHImageManager.default().requestAVAsset(forVideo: phAsset, options: opts) { av, _, _ in
+                    box.asset = av
+                    cont.resume(returning: box.asset)
+                }
+            }
+            guard let avAsset else { return [] }
+            let cgs = await VideoKeyframeHasher.extractPreviewFrames(for: avAsset, maxDimension: 360)
+            return cgs.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+        }.value
+    }
+
+    func handleDroppedFolderURL(_ url: URL) {
+        guard !isScanning else { return }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
+        sourceMode = .localFolder
+        selectedFolderURL = url
+        resetResults()
+        startScan()
+    }
+
+    func prepareClearCachePrompt() async {
+        let stats = await scanner.cacheStats()
+        if stats.rowCount > 0 {
+            let sizeText = ByteCountFormatter.string(fromByteCount: stats.diskBytes, countStyle: .file)
+            cacheStatsSummary = "Removes \(stats.rowCount.formatted()) cached hashes (\(sizeText) on disk). Photos and albums stay untouched; your next scan will re-index fresh signatures."
+        } else {
+            cacheStatsSummary = "The local hash cache is currently empty. Photos and albums stay untouched."
+        }
+        confirmClearCache = true
+    }
+
+    func copyDiagnosticsToPasteboard() {
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0"
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let arch: String
+        #if arch(arm64)
+        arch = "arm64"
+        #else
+        arch = "x86_64"
+        #endif
+        let lines = [
+            "apple-photos-dedupe diagnostics (zero personal filenames or paths)",
+            "App: \(version) (\(build)) · Arch: \(arch) · CPUs: \(cores)",
+            "macOS: \(osVer)",
+            "Source: \(sourceMode.rawValue) · Limited Photos Access: \(isLimitedPhotosAccess)",
+            "Engine: \(algorithm.rawValue) · Similarity: \(Int(similarity.rounded()))% · Rotations: \(matchRotations)",
+            "Rules: ProtectFavorites=\(protectFavorites) · iCloudDownloads=\(allowICloudDownloads) · TieBreaker=\(timePreference.rawValue)",
+            "Last Scan: \(scannedAssetCount) scanned · \(cacheHitCount) cache hits · \(skippedICloudCount) iCloud skipped · \(groups.count) sheets · \(String(format: "%.2fs", lastScanElapsedSeconds))",
+        ]
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        statusBanner = "Copied anonymous diagnostic summary to clipboard."
+    }
+
     func revealInFinder(_ asset: CandidateAsset) {
         guard let url = asset.localFileURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -568,6 +770,7 @@ final class ScanViewModel {
 
     func loadUserAlbumsIfAuthorized() async {
         let status = await stager.authorizationStatus()
+        isLimitedPhotosAccess = (status == .limited)
         if status == .authorized || status == .limited {
             availableAlbums = await stager.fetchUserAlbums()
         }
@@ -581,11 +784,15 @@ final class ScanViewModel {
         }
 
         reclusterTask?.cancel()
+        backgroundEnrichTask?.cancel()
+        metadataHydrateTask?.cancel()
+        isBackgroundEnriching = false
         isScanning = true
         errorMessage = nil
         statusBanner = nil
         photosAccessDenied = false
         stagedAssetIDs.removeAll()
+        lastStagedAssetIDs.removeAll()
         progress = ScanProgress(phase: "Preparing scan…", completed: 0, total: 0)
 
         let mode = sourceMode
@@ -647,6 +854,11 @@ final class ScanViewModel {
                 if let fetchedAlbums {
                     self.availableAlbums = fetchedAlbums
                 }
+                if mode == .photosLibrary {
+                    self.isLimitedPhotosAccess = (await stagerRef.authorizationStatus() == .limited)
+                } else {
+                    self.isLimitedPhotosAccess = false
+                }
                 self.protectedAlbumAssetIDs = fetchedLockedIDs
                 self.lastScanAllowedICloud = (mode == .photosLibrary) ? allowNet : nil
                 self.setCachedRecords(session.records)
@@ -662,6 +874,13 @@ final class ScanViewModel {
                 self.selectedGroupID = ordered.first?.id
                 self.isScanning = false
                 self.progress = nil
+                if !ordered.isEmpty {
+                    let secs = String(format: "%.2fs", session.elapsedSeconds)
+                    self.statusBanner = "Scanned \(session.scannedCount.formatted()) items in \(secs) · found \(ordered.count.formatted()) duplicate \(ordered.count == 1 ? "sheet" : "sheets")."
+                    if mode == .photosLibrary {
+                        self.startBackgroundGroupEnrichment()
+                    }
+                }
             } catch is CancellationError {
                 self?.isScanning = false
                 self?.progress = nil
@@ -685,6 +904,11 @@ final class ScanViewModel {
         reclusterTask = nil
         enrichGroupTask?.cancel()
         enrichGroupTask = nil
+        backgroundEnrichTask?.cancel()
+        backgroundEnrichTask = nil
+        metadataHydrateTask?.cancel()
+        metadataHydrateTask = nil
+        isBackgroundEnriching = false
         isScanning = false
         progress = nil
     }
@@ -715,10 +939,13 @@ final class ScanViewModel {
                 stagedAssetIDs.formUnion(ids)
                 recomputeTotals()
                 if added > 0 {
-                    statusBanner = "Staged \(added) duplicate \(added == 1 ? "item" : "items") into \"\(PhotoAlbumStager.defaultAlbumTitle)\" in Apple Photos."
+                    lastStagedAssetIDs = ids
+                    statusBanner = "Staged \(added) \(added == 1 ? "item" : "items") to \"\(PhotoAlbumStager.defaultAlbumTitle)\" (originals untouched). In Apple Photos, select all in that album and press ⌘⌫ to delete."
                 } else {
+                    lastStagedAssetIDs.removeAll()
                     statusBanner = "Selected items are already in \"\(PhotoAlbumStager.defaultAlbumTitle)\"."
                 }
+                ensureSelectionVisible()
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -742,10 +969,11 @@ final class ScanViewModel {
                     try FileManager.default.trashItem(at: url, resultingItemURL: nil)
                     trashedIDs.insert(asset.id)
                 } catch {
-                    errorMessage = "Could not move \(asset.filename) to Trash: \(error.localizedDescription)"
+                    errorMessage = "Could not move \(asset.filename) to Trash (external or network volumes may not support Trash): \(error.localizedDescription)"
                 }
             }
             if !trashedIDs.isEmpty {
+                lastStagedAssetIDs.removeAll()
                 var remaining = cachedRecords
                 remaining.removeAll { trashedIDs.contains($0.asset.id) }
                 setCachedRecords(remaining)
@@ -754,6 +982,35 @@ final class ScanViewModel {
                 scheduleRecluster(debounced: false)
                 statusBanner = "Moved \(trashedIDs.count) duplicate \(trashedIDs.count == 1 ? "file" : "files") to Trash."
             }
+        }
+    }
+
+    func undoLastStage() async {
+        guard sourceMode == .photosLibrary, !lastStagedAssetIDs.isEmpty, !isStaging else { return }
+        let idsToRemove = lastStagedAssetIDs
+        isStaging = true
+        errorMessage = nil
+        defer { isStaging = false }
+        do {
+            let removed = try await stager.unstageCandidates(assetIdentifiers: idsToRemove)
+            stagedAssetIDs.subtract(idsToRemove)
+            lastStagedAssetIDs.removeAll()
+            recomputeTotals()
+            ensureSelectionVisible()
+            statusBanner = "Removed \(removed) \(removed == 1 ? "item" : "items") from \"\(PhotoAlbumStager.defaultAlbumTitle)\"."
+        } catch {
+            errorMessage = "Could not undo staging: \(error.localizedDescription)"
+        }
+    }
+
+    func clearLocalHashCache() async {
+        guard !isScanning else { return }
+        do {
+            try await scanner.clearCache()
+            cacheHitCount = 0
+            statusBanner = "Cleared local SQLite hash cache. Your next scan will re-index fresh signatures."
+        } catch {
+            errorMessage = "Could not clear local hash cache: \(error.localizedDescription)"
         }
     }
 
@@ -964,6 +1221,9 @@ final class ScanViewModel {
     private func resetResults() {
         reclusterTask?.cancel()
         enrichGroupTask?.cancel()
+        backgroundEnrichTask?.cancel()
+        metadataHydrateTask?.cancel()
+        isBackgroundEnriching = false
         setCachedRecords([])
         setGroups([])
         totalStageableCount = 0
@@ -971,6 +1231,7 @@ final class ScanViewModel {
         preferredKeeperAssetIDs = []
         excludedAssetIDs = []
         stagedAssetIDs = []
+        lastStagedAssetIDs = []
         selectedGroupID = nil
         selectedAnchorAssetID = nil
         loupeCandidate = nil
@@ -978,6 +1239,7 @@ final class ScanViewModel {
         skippedICloudCount = 0
         lastScanElapsedSeconds = 0
         filterMode = .all
+        searchQuery = ""
         lastScanAllowedICloud = nil
         hasCompletedScan = false
         statusBanner = nil
@@ -1123,6 +1385,233 @@ final class ScanViewModel {
             } else {
                 self.selectedGroupID = sorted.first?.id
             }
+            if self.sourceMode == .photosLibrary {
+                self.hydrateAnyPlaceholderFilenamesInGroups()
+            }
+        }
+    }
+
+    /// Hydrates real PHAssetResource filenames/UTIs whenever dragging the similarity slider exposes newly clustered
+    /// Apple Photos assets that still carry placeholder names from deferred XPC scanning.
+    private func hydrateAnyPlaceholderFilenamesInGroups() {
+        var placeholderIDs = Set<String>()
+        for grp in groups {
+            for asset in grp.assets where asset.localFileURL == nil && asset.filename.hasPrefix("Asset-") {
+                placeholderIDs.insert(asset.id)
+            }
+        }
+        guard !placeholderIDs.isEmpty else { return }
+
+        metadataHydrateTask?.cancel()
+        let recordsSnapshot = cachedRecords
+        let scannerRef = scanner
+        metadataHydrateTask = Task { [weak self] in
+            let hydrated = await scannerRef.hydratePhotoKitMetadata(
+                for: recordsSnapshot,
+                targetAssetIDs: placeholderIDs
+            )
+            guard let self, !Task.isCancelled, !hydrated.isEmpty else { return }
+
+            for (assetID, info) in hydrated {
+                guard let idx = self.recordIndexByID[assetID], idx < self.cachedRecords.count else { continue }
+                let rec = self.cachedRecords[idx]
+                let updated = CandidateAsset(
+                    id: rec.asset.id,
+                    filename: info.filename,
+                    pixelWidth: rec.asset.pixelWidth,
+                    pixelHeight: rec.asset.pixelHeight,
+                    byteSize: rec.asset.byteSize,
+                    duration: rec.asset.duration,
+                    creationDate: rec.asset.creationDate,
+                    modificationDate: rec.asset.modificationDate,
+                    formatFidelity: MediaFormatFidelity.infer(filename: info.filename, utiIdentifier: info.uti),
+                    mediaKind: info.mediaKind,
+                    isFavorite: rec.asset.isFavorite,
+                    inProtectedAlbum: rec.asset.inProtectedAlbum,
+                    hasLocation: rec.asset.hasLocation,
+                    isCorrupt: rec.asset.isCorrupt
+                )
+                self.cachedRecords[idx] = ScannedItemRecord(asset: updated, exactSHA256: rec.exactSHA256, signature: rec.signature)
+            }
+
+            var updatedGroups = self.groups
+            for gIdx in updatedGroups.indices {
+                let grp = updatedGroups[gIdx]
+                guard grp.assets.contains(where: { hydrated[$0.id] != nil }) else { continue }
+                let newAssets = grp.assets.map { a -> CandidateAsset in
+                    guard let info = hydrated[a.id] else { return a }
+                    return CandidateAsset(
+                        id: a.id,
+                        filename: info.filename,
+                        pixelWidth: a.pixelWidth,
+                        pixelHeight: a.pixelHeight,
+                        byteSize: a.byteSize,
+                        duration: a.duration,
+                        creationDate: a.creationDate,
+                        modificationDate: a.modificationDate,
+                        formatFidelity: MediaFormatFidelity.infer(filename: info.filename, utiIdentifier: info.uti),
+                        mediaKind: info.mediaKind,
+                        isFavorite: a.isFavorite,
+                        inProtectedAlbum: a.inProtectedAlbum,
+                        hasLocation: a.hasLocation,
+                        isCorrupt: a.isCorrupt
+                    )
+                }
+                let decision = self.currentPolicy.selectDuplicatesToStage(in: newAssets)
+                let newKeeper = decision.keeperID ?? grp.keeperID
+                let ordered = newAssets.sorted { lhs, rhs in
+                    if lhs.id == newKeeper { return true }
+                    if rhs.id == newKeeper { return false }
+                    if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
+                    return lhs.pixelCount > rhs.pixelCount
+                }
+                updatedGroups[gIdx] = DuplicateGroup(
+                    id: grp.id,
+                    matchTier: grp.matchTier,
+                    similarityPercent: grp.similarityPercent,
+                    assets: ordered,
+                    keeperID: newKeeper,
+                    stageIDs: decision.keeperID != nil ? decision.stageIDs : grp.stageIDs
+                )
+            }
+            self.setGroups(updatedGroups)
+            self.recomputeTotals()
+        }
+    }
+
+    /// Progressively populates exact byte sizes & SHA-256 verification across matched Apple Photos image groups
+    /// without blocking scan completion or touching iCloud originals when iCloud downloads are off.
+    private func startBackgroundGroupEnrichment() {
+        backgroundEnrichTask?.cancel()
+        let imageGroups = groups.filter { grp in
+            grp.matchTier != .videoKeyframes && grp.assets.contains { $0.localFileURL == nil && $0.byteSize == 0 }
+        }
+        let targets = Array(imageGroups.prefix(200))
+        guard !targets.isEmpty else { return }
+
+        let allowNet = allowICloudDownloads
+        let scannerRef = scanner
+        isBackgroundEnriching = true
+
+        backgroundEnrichTask = Task { [weak self] in
+            defer { self?.isBackgroundEnriching = false }
+            let batchSize = 4
+            var cursor = 0
+            while cursor < targets.count {
+                guard let self, !Task.isCancelled else { return }
+                let end = min(targets.count, cursor + batchSize)
+                let slice = targets[cursor..<end]
+                var batchRecords: [ScannedItemRecord] = []
+                for grp in slice {
+                    for asset in grp.assets {
+                        guard asset.localFileURL == nil,
+                              let idx = self.recordIndexByID[asset.id],
+                              idx < self.cachedRecords.count
+                        else { continue }
+                        let rec = self.cachedRecords[idx]
+                        if rec.asset.byteSize == 0 || rec.exactSHA256 == nil {
+                            batchRecords.append(rec)
+                        }
+                    }
+                }
+                if !batchRecords.isEmpty {
+                    let enriched = await scannerRef.enrichPhotoKitGroupResources(
+                        records: batchRecords,
+                        allowICloudDownloads: allowNet
+                    )
+                    guard !Task.isCancelled else { return }
+                    if !enriched.isEmpty {
+                        self.applyEnrichedResources(enriched, targetGroupIDs: Set(slice.map(\.id)))
+                    }
+                }
+                cursor = end
+            }
+        }
+    }
+
+    private func applyEnrichedResources(
+        _ enriched: [String: (byteSize: Int64, sha256: String?)],
+        targetGroupIDs: Set<String>
+    ) {
+        for (assetID, info) in enriched {
+            guard let idx = recordIndexByID[assetID], idx < cachedRecords.count else { continue }
+            let rec = cachedRecords[idx]
+            let newBytes = info.byteSize > 0 ? info.byteSize : rec.asset.byteSize
+            let newSHA = info.sha256 ?? rec.exactSHA256
+            let updatedAsset = CandidateAsset(
+                id: rec.asset.id,
+                filename: rec.asset.filename,
+                pixelWidth: rec.asset.pixelWidth,
+                pixelHeight: rec.asset.pixelHeight,
+                byteSize: newBytes,
+                duration: rec.asset.duration,
+                creationDate: rec.asset.creationDate,
+                modificationDate: rec.asset.modificationDate,
+                formatFidelity: rec.asset.formatFidelity,
+                mediaKind: rec.asset.mediaKind,
+                isFavorite: rec.asset.isFavorite,
+                inProtectedAlbum: rec.asset.inProtectedAlbum,
+                hasLocation: rec.asset.hasLocation,
+                isCorrupt: rec.asset.isCorrupt
+            )
+            cachedRecords[idx] = ScannedItemRecord(asset: updatedAsset, exactSHA256: newSHA, signature: rec.signature)
+        }
+
+        var didChangeGroup = false
+        for targetGroupID in targetGroupIDs {
+            guard let gIdx = groupIndexByID[targetGroupID], gIdx < groups.count else { continue }
+            let oldGroup = groups[gIdx]
+            let rawUpdatedAssets = oldGroup.assets.map { a -> CandidateAsset in
+                guard let info = enriched[a.id], info.byteSize > 0 else { return a }
+                return CandidateAsset(
+                    id: a.id,
+                    filename: a.filename,
+                    pixelWidth: a.pixelWidth,
+                    pixelHeight: a.pixelHeight,
+                    byteSize: info.byteSize,
+                    duration: a.duration,
+                    creationDate: a.creationDate,
+                    modificationDate: a.modificationDate,
+                    formatFidelity: a.formatFidelity,
+                    mediaKind: a.mediaKind,
+                    isFavorite: a.isFavorite,
+                    inProtectedAlbum: a.inProtectedAlbum,
+                    hasLocation: a.hasLocation,
+                    isCorrupt: a.isCorrupt
+                )
+            }
+
+            let decision = currentPolicy.selectDuplicatesToStage(in: rawUpdatedAssets)
+            let newKeeperID = decision.keeperID ?? oldGroup.keeperID
+            let orderedUpdatedAssets = rawUpdatedAssets.sorted { lhs, rhs in
+                if lhs.id == newKeeperID { return true }
+                if rhs.id == newKeeperID { return false }
+                if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
+                if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
+                return lhs.byteSize > rhs.byteSize
+            }
+
+            let shas = Set(orderedUpdatedAssets.compactMap { a -> String? in
+                guard let idx = recordIndexByID[a.id], idx < cachedRecords.count else { return nil }
+                return cachedRecords[idx].exactSHA256
+            })
+            let allHaveSHA = orderedUpdatedAssets.allSatisfy { a in
+                guard let idx = recordIndexByID[a.id], idx < cachedRecords.count else { return false }
+                return cachedRecords[idx].exactSHA256 != nil
+            }
+            let isExact = allHaveSHA && shas.count == 1
+            groups[gIdx] = DuplicateGroup(
+                id: oldGroup.id,
+                matchTier: isExact ? .exactSHA256 : oldGroup.matchTier,
+                similarityPercent: isExact ? 100 : oldGroup.similarityPercent,
+                assets: orderedUpdatedAssets,
+                keeperID: newKeeperID,
+                stageIDs: decision.keeperID != nil ? decision.stageIDs : oldGroup.stageIDs
+            )
+            didChangeGroup = true
+        }
+        if didChangeGroup {
+            recomputeTotals()
         }
     }
 
@@ -1190,82 +1679,7 @@ final class ScanViewModel {
                 allowICloudDownloads: allowNet
             )
             guard let self, !Task.isCancelled, !enriched.isEmpty else { return }
-
-            for (assetID, info) in enriched {
-                guard let idx = self.recordIndexByID[assetID], idx < self.cachedRecords.count else { continue }
-                let rec = self.cachedRecords[idx]
-                let newBytes = info.byteSize > 0 ? info.byteSize : rec.asset.byteSize
-                let newSHA = info.sha256 ?? rec.exactSHA256
-                let updatedAsset = CandidateAsset(
-                    id: rec.asset.id,
-                    filename: rec.asset.filename,
-                    pixelWidth: rec.asset.pixelWidth,
-                    pixelHeight: rec.asset.pixelHeight,
-                    byteSize: newBytes,
-                    duration: rec.asset.duration,
-                    creationDate: rec.asset.creationDate,
-                    modificationDate: rec.asset.modificationDate,
-                    formatFidelity: rec.asset.formatFidelity,
-                    mediaKind: rec.asset.mediaKind,
-                    isFavorite: rec.asset.isFavorite,
-                    inProtectedAlbum: rec.asset.inProtectedAlbum,
-                    hasLocation: rec.asset.hasLocation,
-                    isCorrupt: rec.asset.isCorrupt
-                )
-                self.cachedRecords[idx] = ScannedItemRecord(asset: updatedAsset, exactSHA256: newSHA, signature: rec.signature)
-            }
-
-            if let gIdx = self.groupIndexByID[targetGroupID], gIdx < self.groups.count {
-                let oldGroup = self.groups[gIdx]
-                let rawUpdatedAssets = oldGroup.assets.map { a -> CandidateAsset in
-                    guard let info = enriched[a.id], info.byteSize > 0 else { return a }
-                    return CandidateAsset(
-                        id: a.id,
-                        filename: a.filename,
-                        pixelWidth: a.pixelWidth,
-                        pixelHeight: a.pixelHeight,
-                        byteSize: info.byteSize,
-                        duration: a.duration,
-                        creationDate: a.creationDate,
-                        modificationDate: a.modificationDate,
-                        formatFidelity: a.formatFidelity,
-                        mediaKind: a.mediaKind,
-                        isFavorite: a.isFavorite,
-                        inProtectedAlbum: a.inProtectedAlbum,
-                        hasLocation: a.hasLocation,
-                        isCorrupt: a.isCorrupt
-                    )
-                }
-
-                let decision = self.currentPolicy.selectDuplicatesToStage(in: rawUpdatedAssets)
-                let newKeeperID = decision.keeperID ?? oldGroup.keeperID
-                let orderedUpdatedAssets = rawUpdatedAssets.sorted { lhs, rhs in
-                    if lhs.id == newKeeperID { return true }
-                    if rhs.id == newKeeperID { return false }
-                    if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
-                    if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
-                    return lhs.byteSize > rhs.byteSize
-                }
-
-                let shas = Set(orderedUpdatedAssets.compactMap { a -> String? in
-                    guard let idx = self.recordIndexByID[a.id], idx < self.cachedRecords.count else { return nil }
-                    return self.cachedRecords[idx].exactSHA256
-                })
-                let allHaveSHA = orderedUpdatedAssets.allSatisfy { a in
-                    guard let idx = self.recordIndexByID[a.id], idx < self.cachedRecords.count else { return false }
-                    return self.cachedRecords[idx].exactSHA256 != nil
-                }
-                let isExact = allHaveSHA && shas.count == 1
-                self.groups[gIdx] = DuplicateGroup(
-                    id: oldGroup.id,
-                    matchTier: isExact ? .exactSHA256 : oldGroup.matchTier,
-                    similarityPercent: isExact ? 100 : oldGroup.similarityPercent,
-                    assets: orderedUpdatedAssets,
-                    keeperID: newKeeperID,
-                    stageIDs: decision.keeperID != nil ? decision.stageIDs : oldGroup.stageIDs
-                )
-                self.recomputeTotals()
-            }
+            self.applyEnrichedResources(enriched, targetGroupIDs: [targetGroupID])
         }
     }
 
@@ -1290,11 +1704,21 @@ final class ScanViewModel {
             return sum
         }
 
+        func pixelsFor(_ g: DuplicateGroup) -> Int64 {
+            let keeper = activeKeeperID(for: g)
+            var sum: Int64 = 0
+            for a in g.assets where a.id != keeper {
+                sum += max(0, a.pixelCount)
+            }
+            return sum
+        }
+
         switch sortOrder {
         case .reclaimableBytes:
-            let keyed = input.map { ($0, bytesFor($0)) }
+            let keyed = input.map { ($0, bytesFor($0), pixelsFor($0)) }
             return keyed.sorted { lhs, rhs in
                 if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                if lhs.2 != rhs.2 { return lhs.2 > rhs.2 }
                 if lhs.0.assets.count != rhs.0.assets.count { return lhs.0.assets.count > rhs.0.assets.count }
                 return lhs.0.id < rhs.0.id
             }.map(\.0)
