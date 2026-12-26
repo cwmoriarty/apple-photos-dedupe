@@ -59,6 +59,9 @@ final class ScanViewModel {
     var selectedFolderURL: URL?
     var algorithm: PerceptualAlgorithm = .pHash {
         didSet {
+            if oldValue != .visionFeaturePrint {
+                lastNonVisionAlgorithm = oldValue
+            }
             UserDefaults.standard.set(algorithm.rawValue, forKey: PrefKey.algorithm)
             handleAlgorithmChange()
         }
@@ -84,6 +87,9 @@ final class ScanViewModel {
     var allowICloudDownloads: Bool = false {
         didSet {
             UserDefaults.standard.set(allowICloudDownloads, forKey: PrefKey.allowICloudDownloads)
+            if oldValue != allowICloudDownloads {
+                enrichmentAttemptedIDs.removeAll()
+            }
         }
     }
     var timePreference: TimestampPreference = .oldest {
@@ -178,6 +184,25 @@ final class ScanViewModel {
         return "\(rate.formatted())/s · \(String(format: "%.2fs", lastScanElapsedSeconds))"
     }
 
+    /// Live scan rate and estimated time remaining for multi-second / large-library cold scans.
+    var scanRateAndETAText: String? {
+        guard isScanning, let p = progress, p.total > 0, p.completed >= 20, p.completed < p.total else {
+            return nil
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - scanStartUptime
+        guard elapsed >= 0.6 else { return nil }
+        let rate = Double(p.completed) / elapsed
+        guard rate >= 0.5 else { return nil }
+        let remSec = Int((Double(p.total - p.completed) / rate).rounded())
+        let etaText: String
+        if remSec >= 60 {
+            etaText = "~\(remSec / 60)m \(remSec % 60)s left"
+        } else {
+            etaText = "~\(max(1, remSec))s left"
+        }
+        return "\(Int(rate.rounded()).formatted())/s · \(etaText)"
+    }
+
     var selectedGroupID: String? {
         didSet {
             if let id = selectedGroupID, let g = group(withID: id) {
@@ -211,8 +236,13 @@ final class ScanViewModel {
     var loupeCandidate: CandidateAsset?
     var confirmTrashSelectedGroup = false
     var confirmClearCache = false
+    var confirmVisionBackfill = false
+    private(set) var pendingVisionBackfillCount = 0
     private(set) var isModalPanelOpen = false
 
+    private var lastNonVisionAlgorithm: PerceptualAlgorithm = .pHash
+    private var scanStartUptime: TimeInterval = 0
+    private var enrichmentAttemptedIDs: Set<String> = []
     private var selectedAnchorAssetID: String?
     @ObservationIgnored private var cachedRecords: [ScannedItemRecord] = []
     @ObservationIgnored private var recordIndexByID: [String: Int] = [:]
@@ -223,6 +253,60 @@ final class ScanViewModel {
     private var enrichGroupTask: Task<Void, Never>?
     private var backgroundEnrichTask: Task<Void, Never>?
     private var metadataHydrateTask: Task<Void, Never>?
+    private var externalSyncTask: Task<Void, Never>?
+    @ObservationIgnored private let cleanupBox = ResourceCleanupBox()
+
+    private final class ResourceCleanupBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var photosObserver: PhotosChangeObserverBridge?
+        private var scopedURL: URL?
+
+        func setObserver(_ obs: PhotosChangeObserverBridge) {
+            lock.lock()
+            let old = photosObserver
+            photosObserver = obs
+            lock.unlock()
+            if let old { PHPhotoLibrary.shared().unregisterChangeObserver(old) }
+        }
+
+        func hasObserver() -> Bool {
+            lock.lock()
+            let present = photosObserver != nil
+            lock.unlock()
+            return present
+        }
+
+        func setScopedURL(_ url: URL?) {
+            lock.lock()
+            let old = scopedURL
+            scopedURL = nil
+            lock.unlock()
+            old?.stopAccessingSecurityScopedResource()
+            if let url, url.startAccessingSecurityScopedResource() {
+                lock.lock()
+                scopedURL = url
+                lock.unlock()
+            }
+        }
+
+        deinit {
+            if let obs = photosObserver {
+                PHPhotoLibrary.shared().unregisterChangeObserver(obs)
+            }
+            scopedURL?.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    private final class PhotosChangeObserverBridge: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sendable {
+        private let onChange: @Sendable () -> Void
+        init(onChange: @escaping @Sendable () -> Void) {
+            self.onChange = onChange
+            super.init()
+        }
+        func photoLibraryDidChange(_ changeInstance: PHChange) {
+            onChange()
+        }
+    }
     private let scanner = PhotoLibraryScanner()
     private let stager = PhotoAlbumStager()
     private let thumbnailCache: NSCache<NSString, NSImage> = {
@@ -704,11 +788,45 @@ final class ScanViewModel {
     func handleDroppedFolderURL(_ url: URL) {
         guard !isScanning else { return }
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            statusBanner = "Drop a folder onto the window to scan local files for duplicates."
+            return
+        }
         sourceMode = .localFolder
-        selectedFolderURL = url
+        updateSelectedFolderURL(url)
         resetResults()
         startScan()
+    }
+
+    private func updateSelectedFolderURL(_ url: URL?) {
+        selectedFolderURL = url
+        cleanupBox.setScopedURL(url)
+    }
+
+    /// Loads an AVPlayerItem for inline side-by-side video playback inside the Optical Loupe.
+    func videoPlayerItem(for asset: CandidateAsset) async -> AVPlayerItem? {
+        guard asset.mediaKind == .video else { return nil }
+        if let fileURL = asset.localFileURL {
+            return AVPlayerItem(url: fileURL)
+        }
+        let allowNet = allowICloudDownloads
+        let localID = asset.id
+        final class ItemBox: @unchecked Sendable { var item: AVPlayerItem? }
+        return await withCheckedContinuation { cont in
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+            guard let phAsset = fetched.firstObject else {
+                cont.resume(returning: nil)
+                return
+            }
+            let opts = PHVideoRequestOptions()
+            opts.deliveryMode = .mediumQualityFormat
+            opts.isNetworkAccessAllowed = allowNet
+            let box = ItemBox()
+            PHImageManager.default().requestPlayerItem(forVideo: phAsset, options: opts) { playerItem, _ in
+                box.item = playerItem
+                cont.resume(returning: box.item)
+            }
+        }
     }
 
     func prepareClearCachePrompt() async {
@@ -763,7 +881,7 @@ final class ScanViewModel {
         let response = panel.runModal()
         isModalPanelOpen = false
         if response == .OK, let url = panel.url {
-            selectedFolderURL = url
+            updateSelectedFolderURL(url)
             resetResults()
         }
     }
@@ -772,7 +890,56 @@ final class ScanViewModel {
         let status = await stager.authorizationStatus()
         isLimitedPhotosAccess = (status == .limited)
         if status == .authorized || status == .limited {
+            registerPhotosObserverIfNeeded()
             availableAlbums = await stager.fetchUserAlbums()
+        }
+    }
+
+    private func registerPhotosObserverIfNeeded() {
+        guard !cleanupBox.hasObserver() else { return }
+        let bridge = PhotosChangeObserverBridge { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.scheduleExternalPhotosSync()
+            }
+        }
+        cleanupBox.setObserver(bridge)
+        PHPhotoLibrary.shared().register(bridge)
+    }
+
+    private func scheduleExternalPhotosSync() {
+        guard sourceMode == .photosLibrary, !isScanning, !groups.isEmpty else { return }
+        externalSyncTask?.cancel()
+        let trackedIDs = Array(Set(groups.flatMap { $0.assets.map(\.id) }))
+        guard !trackedIDs.isEmpty else { return }
+
+        externalSyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, !self.isScanning, self.sourceMode == .photosLibrary else { return }
+            let existingIDs: Set<String> = await Task.detached(priority: .utility) {
+                var alive = Set<String>()
+                alive.reserveCapacity(trackedIDs.count)
+                autoreleasepool {
+                    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: trackedIDs, options: nil)
+                    fetched.enumerateObjects { asset, _, _ in
+                        alive.insert(asset.localIdentifier)
+                    }
+                }
+                return alive
+            }.value
+            guard !Task.isCancelled else { return }
+            let deletedIDs = Set(trackedIDs).subtracting(existingIDs)
+            guard !deletedIDs.isEmpty else { return }
+
+            var remaining = self.cachedRecords
+            remaining.removeAll { deletedIDs.contains($0.asset.id) }
+            self.setCachedRecords(remaining)
+            self.stagedAssetIDs.subtract(deletedIDs)
+            self.lastStagedAssetIDs.removeAll { deletedIDs.contains($0) }
+            self.preferredKeeperAssetIDs.subtract(deletedIDs)
+            self.excludedAssetIDs.subtract(deletedIDs)
+            self.enrichmentAttemptedIDs.subtract(deletedIDs)
+            self.scheduleRecluster(debounced: false)
+            self.statusBanner = "Synced with Apple Photos: removed \(deletedIDs.count) deleted \(deletedIDs.count == 1 ? "item" : "items") from contact sheets."
         }
     }
 
@@ -786,8 +953,11 @@ final class ScanViewModel {
         reclusterTask?.cancel()
         backgroundEnrichTask?.cancel()
         metadataHydrateTask?.cancel()
+        externalSyncTask?.cancel()
         isBackgroundEnriching = false
         isScanning = true
+        scanStartUptime = ProcessInfo.processInfo.systemUptime
+        enrichmentAttemptedIDs.removeAll()
         errorMessage = nil
         statusBanner = nil
         photosAccessDenied = false
@@ -856,6 +1026,7 @@ final class ScanViewModel {
                 }
                 if mode == .photosLibrary {
                     self.isLimitedPhotosAccess = (await stagerRef.authorizationStatus() == .limited)
+                    self.registerPhotosObserverIfNeeded()
                 } else {
                     self.isLimitedPhotosAccess = false
                 }
@@ -951,28 +1122,38 @@ final class ScanViewModel {
             }
         case .localFolder:
             guard let folderURL = selectedFolderURL else { return }
-            let didAccess = folderURL.startAccessingSecurityScopedResource()
-            defer { if didAccess { folderURL.stopAccessingSecurityScopedResource() } }
+            let targetAssets = assets
+            let outcome: (trashedIDs: Set<String>, lastError: String?) = await Task.detached(priority: .userInitiated) {
+                let didAccess = folderURL.startAccessingSecurityScopedResource()
+                defer { if didAccess { folderURL.stopAccessingSecurityScopedResource() } }
 
-            let rootRealPath = folderURL.resolvingSymlinksInPath().standardizedFileURL.path
-            let rootPrefix = rootRealPath.hasSuffix("/") ? rootRealPath : (rootRealPath + "/")
+                let rootRealPath = folderURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let rootPrefix = rootRealPath.hasSuffix("/") ? rootRealPath : (rootRealPath + "/")
 
-            var trashedIDs = Set<String>()
-            for asset in assets {
-                guard let url = asset.localFileURL else { continue }
-                let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
-                guard vals?.isSymbolicLink != true, vals?.isRegularFile == true else { continue }
-                let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
-                guard resolved.hasPrefix(rootPrefix) else { continue }
+                var trashedIDs = Set<String>()
+                var lastErr: String?
+                for asset in targetAssets {
+                    guard let url = asset.localFileURL else { continue }
+                    let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                    guard vals?.isSymbolicLink != true, vals?.isRegularFile == true else { continue }
+                    let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard resolved.hasPrefix(rootPrefix) else { continue }
 
-                do {
-                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-                    trashedIDs.insert(asset.id)
-                } catch {
-                    errorMessage = "Could not move \(asset.filename) to Trash (external or network volumes may not support Trash): \(error.localizedDescription)"
+                    do {
+                        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                        trashedIDs.insert(asset.id)
+                    } catch {
+                        lastErr = "Could not move \(asset.filename) to Trash (external or network volumes may not support Trash): \(error.localizedDescription)"
+                    }
                 }
+                return (trashedIDs, lastErr)
+            }.value
+
+            if let err = outcome.lastError {
+                errorMessage = err
             }
-            if !trashedIDs.isEmpty {
+            if !outcome.trashedIDs.isEmpty {
+                let trashedIDs = outcome.trashedIDs
                 lastStagedAssetIDs.removeAll()
                 var remaining = cachedRecords
                 remaining.removeAll { trashedIDs.contains($0.asset.id) }
@@ -1223,7 +1404,11 @@ final class ScanViewModel {
         enrichGroupTask?.cancel()
         backgroundEnrichTask?.cancel()
         metadataHydrateTask?.cancel()
+        externalSyncTask?.cancel()
         isBackgroundEnriching = false
+        enrichmentAttemptedIDs.removeAll()
+        confirmVisionBackfill = false
+        pendingVisionBackfillCount = 0
         setCachedRecords([])
         setGroups([])
         totalStageableCount = 0
@@ -1250,13 +1435,19 @@ final class ScanViewModel {
     private func handleAlgorithmChange() {
         guard !cachedRecords.isEmpty, !isScanning else { return }
         if algorithm == .visionFeaturePrint {
-            let needsBackfill = cachedRecords.contains { rec in
-                rec.asset.mediaKind != .video
+            let missingCount = cachedRecords.reduce(0) { acc, rec in
+                let missing = rec.asset.mediaKind != .video
                     && !rec.signature.isCorrupt
                     && !rec.signature.isSkippedICloud
                     && rec.signature.visionPrints.isEmpty
+                return acc + (missing ? 1 : 0)
             }
-            if needsBackfill {
+            if missingCount > 1_000 {
+                pendingVisionBackfillCount = missingCount
+                confirmVisionBackfill = true
+                return
+            }
+            if missingCount > 0 {
                 runVisionBackfill()
                 return
             }
@@ -1264,9 +1455,22 @@ final class ScanViewModel {
         scheduleRecluster(debounced: false)
     }
 
+    func confirmStartVisionBackfill() {
+        confirmVisionBackfill = false
+        pendingVisionBackfillCount = 0
+        runVisionBackfill()
+    }
+
+    func cancelVisionBackfill() {
+        confirmVisionBackfill = false
+        pendingVisionBackfillCount = 0
+        algorithm = lastNonVisionAlgorithm
+    }
+
     private func runVisionBackfill() {
         reclusterTask?.cancel()
         isScanning = true
+        scanStartUptime = ProcessInfo.processInfo.systemUptime
         errorMessage = nil
         let recordsSnapshot = cachedRecords
         let folderURL = sourceMode == .localFolder ? selectedFolderURL : nil
@@ -1660,6 +1864,7 @@ final class ScanViewModel {
     private func enrichSelectedGroupIfNeeded(_ group: DuplicateGroup) {
         let targetRecords: [ScannedItemRecord] = group.assets.compactMap { asset in
             guard asset.localFileURL == nil,
+                  !enrichmentAttemptedIDs.contains(asset.id),
                   let idx = recordIndexByID[asset.id]
             else { return nil }
             let rec = cachedRecords[idx]
@@ -1667,6 +1872,9 @@ final class ScanViewModel {
             return rec
         }
         guard !targetRecords.isEmpty else { return }
+        for rec in targetRecords {
+            enrichmentAttemptedIDs.insert(rec.asset.id)
+        }
 
         enrichGroupTask?.cancel()
         let allowNet = allowICloudDownloads

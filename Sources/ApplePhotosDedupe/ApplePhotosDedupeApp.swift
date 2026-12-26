@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import AVKit
 import DedupeEngine
 import SwiftUI
 import UniformTypeIdentifiers
@@ -303,6 +304,20 @@ struct MainWorkspaceView: View {
         } message: {
             Text(viewModel.cacheStatsSummary)
         }
+        .confirmationDialog(
+            "Extract Apple Vision prints for \(viewModel.pendingVisionBackfillCount.formatted()) photos?",
+            isPresented: $viewModel.confirmVisionBackfill,
+            titleVisibility: .visible
+        ) {
+            Button("Extract Vision Prints") {
+                viewModel.confirmStartVisionBackfill()
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.cancelVisionBackfill()
+            }
+        } message: {
+            Text("Apple Vision runs 4 neural inferences per photo (saved locally to SQLite cache for future scans). You can stop anytime.")
+        }
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -350,6 +365,7 @@ struct MainWorkspaceView: View {
               !confirmTrashAll,
               !viewModel.confirmTrashSelectedGroup,
               !viewModel.confirmClearCache,
+              !viewModel.confirmVisionBackfill,
               !Self.isEditingTextInput()
         else {
             return .ignored
@@ -784,8 +800,13 @@ struct DetailColumnContainerView: View {
                             .font(.caption)
                             .lineLimit(1)
                         Spacer()
+                        if let rateETA = viewModel.scanRateAndETAText {
+                            Text(rateETA)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(EcosystemPalette.accent)
+                        }
                         if progress.total > 0 {
-                            Text("\(progress.completed) / \(progress.total)")
+                            Text("\(progress.completed.formatted()) / \(progress.total.formatted())")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -1065,12 +1086,32 @@ struct AssetContactCardView: View {
         !isKeeper && viewModel.isStaged(asset)
     }
 
+    private static let frameDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%d:%02d", m, s)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(String(format: "FRAME %02d", frameNumber))
-                    .font(.system(size: 10, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(.secondary)
+                if let date = asset.creationDate {
+                    Text("\(String(format: "FRAME %02d", frameNumber)) · \(Self.frameDateFormatter.string(from: date))")
+                        .font(.system(size: 10, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(String(format: "FRAME %02d", frameNumber))
+                        .font(.system(size: 10, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 statusBadge
             }
@@ -1094,6 +1135,10 @@ struct AssetContactCardView: View {
                 Text("\(asset.pixelWidth)×\(asset.pixelHeight) (\(asset.megapixelsText))")
                 Text("·")
                 Text(asset.formatLabel)
+                if asset.mediaKind == .video && asset.duration > 0 {
+                    Text("·")
+                    Text(Self.formatDuration(asset.duration))
+                }
                 if asset.byteSize > 0 {
                     Text("·")
                     Text(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))
@@ -1322,10 +1367,14 @@ struct LoupeComparisonSheet: View {
     let initialCandidate: CandidateAsset
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var loupeFocused: Bool
     @State private var activeCandidateID: String
     @State private var inspectMode: LoupeInspectMode = .sideBySide
     @State private var splitPosition: CGFloat = 0.5
     @State private var blinkShowingCandidate = false
+    @State private var showVideoPlayers = false
+    @State private var keeperPlayer: AVPlayer?
+    @State private var candidatePlayer: AVPlayer?
     @State private var diffImage: NSImage?
     @State private var isLoadingDiff = false
     @State private var sharpnessScores: (keeper: Double, candidate: Double)?
@@ -1454,6 +1503,15 @@ struct LoupeComparisonSheet: View {
 
                 Spacer()
 
+                if keeper.mediaKind == .video {
+                    Button {
+                        showVideoPlayers.toggle()
+                    } label: {
+                        Label(showVideoPlayers ? "Frames" : "Play Video", systemImage: showVideoPlayers ? "photo.on.rectangle" : "play.rectangle")
+                    }
+                    .controlSize(.small)
+                }
+
                 if !activeCandidate.isCorrupt {
                     let isProtectedOrStaged = viewModel.isStaged(activeCandidate)
                         || activeCandidate.inProtectedAlbum
@@ -1485,92 +1543,134 @@ struct LoupeComparisonSheet: View {
             Divider()
 
             Group {
-                switch inspectMode {
-                case .sideBySide:
+                if showVideoPlayers && keeper.mediaKind == .video {
                     HStack(spacing: 1) {
-                        LoupePaneView(
-                            viewModel: viewModel,
-                            asset: keeper,
-                            roleLabel: "KEEPER",
-                            isKeeper: true,
-                            zoom: zoom,
-                            panOffset: panOffset,
-                            onDrag: handleDrag,
-                            onDragEnd: handleDragEnd,
-                            onMagnify: handleMagnify,
-                            onMagnifyEnd: handleMagnifyEnd
-                        )
+                        VStack(spacing: 0) {
+                            if let kp = keeperPlayer {
+                                VideoPlayer(player: kp)
+                            } else {
+                                ProgressView("Loading keeper video…")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(Color.black.opacity(0.9))
+                            }
+                            HStack {
+                                Text("KEEPER · \(keeper.filename)")
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(EcosystemPalette.accent)
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(EcosystemPalette.canvas)
+                        }
                         Divider()
-                        LoupePaneView(
-                            viewModel: viewModel,
-                            asset: activeCandidate,
-                            roleLabel: "CANDIDATE",
-                            isKeeper: false,
-                            zoom: zoom,
-                            panOffset: panOffset,
-                            onDrag: handleDrag,
-                            onDragEnd: handleDragEnd,
-                            onMagnify: handleMagnify,
-                            onMagnifyEnd: handleMagnifyEnd
-                        )
-                    }
-                case .splitWipe:
-                    SplitWipeStageView(
-                        viewModel: viewModel,
-                        keeper: keeper,
-                        candidate: activeCandidate,
-                        splitPosition: $splitPosition,
-                        zoom: zoom,
-                        panOffset: panOffset,
-                        onMagnify: handleMagnify,
-                        onMagnifyEnd: handleMagnifyEnd
-                    )
-                case .blink:
-                    VStack(spacing: 0) {
-                        LoupePaneView(
-                            viewModel: viewModel,
-                            asset: blinkShowingCandidate ? activeCandidate : keeper,
-                            roleLabel: blinkShowingCandidate ? "CANDIDATE (BLINK · PRESS B)" : "KEEPER (BLINK · PRESS B)",
-                            isKeeper: !blinkShowingCandidate,
-                            zoom: zoom,
-                            panOffset: panOffset,
-                            onDrag: handleDrag,
-                            onDragEnd: handleDragEnd,
-                            onMagnify: handleMagnify,
-                            onMagnifyEnd: handleMagnifyEnd
-                        )
-                    }
-                case .diffMap:
-                    ZStack {
-                        Color(nsColor: NSColor(srgbRed: 0x16 / 255.0, green: 0x15 / 255.0, blue: 0x13 / 255.0, alpha: 1.0))
-                        if let diffImage {
-                            Image(nsImage: diffImage)
-                                .resizable()
-                                .scaledToFit()
-                                .padding(12)
-                                .scaleEffect(zoom)
-                                .offset(panOffset)
-                        } else if isLoadingDiff {
-                            ProgressView("Computing 4× pixel difference map…")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Unable to render pixel difference for this media pair.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        VStack(spacing: 0) {
+                            if let cp = candidatePlayer {
+                                VideoPlayer(player: cp)
+                            } else {
+                                ProgressView("Loading candidate video…")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(Color.black.opacity(0.9))
+                            }
+                            HStack {
+                                Text("CANDIDATE · \(activeCandidate.filename)")
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(EcosystemPalette.ochre)
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(EcosystemPalette.canvas)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .gesture(
-                        DragGesture()
-                            .onChanged { val in handleDrag(val.translation) }
-                            .onEnded { _ in handleDragEnd() }
-                    )
-                    .simultaneousGesture(
-                        MagnifyGesture()
-                            .onChanged { val in handleMagnify(val.magnification) }
-                            .onEnded { _ in handleMagnifyEnd() }
-                    )
+                } else {
+                    switch inspectMode {
+                    case .sideBySide:
+                        HStack(spacing: 1) {
+                            LoupePaneView(
+                                viewModel: viewModel,
+                                asset: keeper,
+                                roleLabel: "KEEPER",
+                                isKeeper: true,
+                                zoom: zoom,
+                                panOffset: panOffset,
+                                onDrag: handleDrag,
+                                onDragEnd: handleDragEnd,
+                                onMagnify: handleMagnify,
+                                onMagnifyEnd: handleMagnifyEnd
+                            )
+                            Divider()
+                            LoupePaneView(
+                                viewModel: viewModel,
+                                asset: activeCandidate,
+                                roleLabel: "CANDIDATE",
+                                isKeeper: false,
+                                zoom: zoom,
+                                panOffset: panOffset,
+                                onDrag: handleDrag,
+                                onDragEnd: handleDragEnd,
+                                onMagnify: handleMagnify,
+                                onMagnifyEnd: handleMagnifyEnd
+                            )
+                        }
+                    case .splitWipe:
+                        SplitWipeStageView(
+                            viewModel: viewModel,
+                            keeper: keeper,
+                            candidate: activeCandidate,
+                            splitPosition: $splitPosition,
+                            zoom: zoom,
+                            panOffset: panOffset,
+                            onDrag: handleDrag,
+                            onDragEnd: handleDragEnd,
+                            onMagnify: handleMagnify,
+                            onMagnifyEnd: handleMagnifyEnd
+                        )
+                    case .blink:
+                        VStack(spacing: 0) {
+                            LoupePaneView(
+                                viewModel: viewModel,
+                                asset: blinkShowingCandidate ? activeCandidate : keeper,
+                                roleLabel: blinkShowingCandidate ? "CANDIDATE (BLINK · PRESS B)" : "KEEPER (BLINK · PRESS B)",
+                                isKeeper: !blinkShowingCandidate,
+                                zoom: zoom,
+                                panOffset: panOffset,
+                                onDrag: handleDrag,
+                                onDragEnd: handleDragEnd,
+                                onMagnify: handleMagnify,
+                                onMagnifyEnd: handleMagnifyEnd
+                            )
+                        }
+                    case .diffMap:
+                        ZStack {
+                            Color(nsColor: NSColor(srgbRed: 0x16 / 255.0, green: 0x15 / 255.0, blue: 0x13 / 255.0, alpha: 1.0))
+                            if let diffImage {
+                                Image(nsImage: diffImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .padding(12)
+                                    .scaleEffect(zoom)
+                                    .offset(panOffset)
+                            } else if isLoadingDiff {
+                                ProgressView("Computing 4× pixel difference map…")
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("Unable to render pixel difference for this media pair.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .gesture(
+                            DragGesture()
+                                .onChanged { val in handleDrag(val.translation) }
+                                .onEnded { _ in handleDragEnd() }
+                        )
+                        .simultaneousGesture(
+                            MagnifyGesture()
+                                .onChanged { val in handleMagnify(val.magnification) }
+                                .onEnded { _ in handleMagnifyEnd() }
+                        )
+                    }
                 }
             }
             .frame(minWidth: 980, minHeight: 540)
@@ -1663,6 +1763,31 @@ struct LoupeComparisonSheet: View {
             .background(EcosystemPalette.canvas)
         }
         .tint(EcosystemPalette.accent)
+        .focusable()
+        .focusEffectDisabled()
+        .focused($loupeFocused)
+        .onAppear {
+            loupeFocused = true
+        }
+        .onDisappear {
+            keeperPlayer?.pause()
+            candidatePlayer?.pause()
+            keeperPlayer = nil
+            candidatePlayer = nil
+        }
+        .task(id: "\(showVideoPlayers):\(keeper.id):\(activeCandidate.id)") {
+            keeperPlayer?.pause()
+            candidatePlayer?.pause()
+            guard showVideoPlayers && keeper.mediaKind == .video else {
+                keeperPlayer = nil
+                candidatePlayer = nil
+                return
+            }
+            async let kItem = viewModel.videoPlayerItem(for: keeper)
+            async let cItem = viewModel.videoPlayerItem(for: activeCandidate)
+            if let ki = await kItem { keeperPlayer = AVPlayer(playerItem: ki) }
+            if let ci = await cItem { candidatePlayer = AVPlayer(playerItem: ci) }
+        }
         .task(id: "\(keeper.id):\(activeCandidate.id)") {
             sharpnessScores = await viewModel.loupeSharpness(keeper: keeper, candidate: activeCandidate)
             if keeper.mediaKind == .video {
@@ -1688,11 +1813,30 @@ struct LoupeComparisonSheet: View {
                 return .handled
             }
             switch press.characters.lowercased() {
-            case "1": inspectMode = .sideBySide; return .handled
-            case "2": inspectMode = .splitWipe; return .handled
-            case "3": inspectMode = .blink; return .handled
-            case "4", "d": inspectMode = .diffMap; return .handled
+            case "1": showVideoPlayers = false; inspectMode = .sideBySide; return .handled
+            case "2": showVideoPlayers = false; inspectMode = .splitWipe; return .handled
+            case "3": showVideoPlayers = false; inspectMode = .blink; return .handled
+            case "4", "d": showVideoPlayers = false; inspectMode = .diffMap; return .handled
+            case "p":
+                if keeper.mediaKind == .video {
+                    showVideoPlayers.toggle()
+                    return .handled
+                }
+                return .ignored
+            case "+", "=":
+                zoom = min(6.0, zoom + 0.5)
+                return .handled
+            case "-":
+                zoom = max(1.0, zoom - 0.5)
+                if zoom <= 1.01 { panOffset = .zero; dragStartOffset = .zero }
+                return .handled
+            case "0":
+                zoom = 1.0
+                panOffset = .zero
+                dragStartOffset = .zero
+                return .handled
             case "b":
+                showVideoPlayers = false
                 if inspectMode != .blink {
                     inspectMode = .blink
                     blinkShowingCandidate = true
@@ -1743,8 +1887,11 @@ struct SplitWipeStageView: View {
     @Binding var splitPosition: CGFloat
     let zoom: CGFloat
     let panOffset: CGSize
+    let onDrag: (CGSize) -> Void
+    let onDragEnd: () -> Void
     let onMagnify: (CGFloat) -> Void
     let onMagnifyEnd: () -> Void
+    @State private var isDraggingCurtain: Bool?
 
     var body: some View {
         GeometryReader { geo in
@@ -1810,7 +1957,21 @@ struct SplitWipeStageView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
-                        splitPosition = min(0.95, max(0.05, val.location.x / width))
+                        if isDraggingCurtain == nil {
+                            let nearCurtain = abs(val.startLocation.x - splitX) <= 36
+                            isDraggingCurtain = (zoom <= 1.01) || nearCurtain
+                        }
+                        if isDraggingCurtain == true {
+                            splitPosition = min(0.95, max(0.05, val.location.x / width))
+                        } else {
+                            onDrag(val.translation)
+                        }
+                    }
+                    .onEnded { _ in
+                        if isDraggingCurtain == false {
+                            onDragEnd()
+                        }
+                        isDraggingCurtain = nil
                     }
             )
             .simultaneousGesture(
@@ -1859,7 +2020,7 @@ struct LoupePaneView: View {
             HStack {
                 Text(roleLabel)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(isKeeper ? EcosystemPalette.accent : .orange)
+                    .foregroundStyle(isKeeper ? EcosystemPalette.accent : EcosystemPalette.ochre)
                 Text(asset.filename)
                     .font(.system(.caption, design: .monospaced))
                     .lineLimit(1)
@@ -1874,10 +2035,14 @@ struct LoupePaneView: View {
     }
 
     private var metadataText: String {
-        let dims = "\(asset.pixelWidth)×\(asset.pixelHeight) · \(asset.formatLabel)"
-        if asset.byteSize > 0 {
-            return "\(dims) · \(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))"
+        var parts = ["\(asset.pixelWidth)×\(asset.pixelHeight)", asset.formatLabel]
+        if asset.mediaKind == .video && asset.duration > 0 {
+            let total = max(0, Int(asset.duration.rounded()))
+            parts.append(String(format: "%d:%02d", total / 60, total % 60))
         }
-        return dims
+        if asset.byteSize > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: asset.byteSize, countStyle: .file))
+        }
+        return parts.joined(separator: " · ")
     }
 }

@@ -508,6 +508,52 @@ public actor HashCacheStore {
         _ = sqlite3_exec(db, "VACUUM;", nil, nil, nil)
     }
 
+    /// Prunes stale Apple Photos cache rows (non-filesystem asset_ids) that no longer exist in the active library,
+    /// keeping local-folder path entries (prefixed with `/`) untouched.
+    public func pruneOrphanedPhotosRows(keepingIDs validPhotoIDs: Set<String>) throws -> Int {
+        guard let db, !validPhotoIDs.isEmpty else { return 0 }
+        var staleIDs: [String] = []
+        var scanStmt: OpaquePointer?
+        let scanSQL = "SELECT asset_id FROM asset_hashes WHERE asset_id NOT LIKE '/%';"
+        guard sqlite3_prepare_v2(db, scanSQL, -1, &scanStmt, nil) == SQLITE_OK else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        while sqlite3_step(scanStmt) == SQLITE_ROW {
+            if let id = columnText(scanStmt, index: 0), !validPhotoIDs.contains(id) {
+                staleIDs.append(id)
+            }
+        }
+        sqlite3_finalize(scanStmt)
+        guard !staleIDs.isEmpty else { return 0 }
+
+        var delStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM asset_hashes WHERE asset_id = ?1;", -1, &delStmt, nil) == SQLITE_OK else {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(delStmt) }
+
+        if sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) != SQLITE_OK {
+            throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        do {
+            for id in staleIDs {
+                sqlite3_reset(delStmt)
+                sqlite3_clear_bindings(delStmt)
+                bindText(delStmt, index: 1, value: id)
+                guard sqlite3_step(delStmt) == SQLITE_DONE else {
+                    throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+                }
+            }
+            if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                throw HashCacheError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        } catch {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
+        }
+        return staleIDs.count
+    }
+
     /// Returns the persisted row count and combined SQLite + WAL disk footprint in bytes.
     public func stats() -> (rowCount: Int, diskBytes: Int64) {
         var rows = 0

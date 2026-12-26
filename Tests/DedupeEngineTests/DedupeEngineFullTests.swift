@@ -1494,7 +1494,7 @@ struct DedupeEngineFullTests {
         )
         let csv = try #require(String(data: DuplicateReportExporter.encodeCSV(report), encoding: .utf8))
         #expect(csv.contains("decision_reason"))
-        #expect(csv.contains("Higher format fidelity (RAW over JPEG)"))
+        #expect(csv.contains("Substantially higher resolution (12 MP over 3.0 MP)"))
 
         let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xD9])
         let html = try #require(String(data: DuplicateReportExporter.encodeHTML(report, thumbnailsByAssetID: ["k": fakeJPEG, "c": fakeJPEG]), encoding: .utf8))
@@ -1502,5 +1502,28 @@ struct DedupeEngineFullTests {
         #expect(html.contains("Split-Wipe Loupe"))
         #expect(html.contains("tier-bar-wrap"))
         #expect(html.contains("Print / PDF"))
+        #expect(html.contains("Content-Security-Policy"))
+    }
+
+    @Test("HashCacheStore pruneOrphanedPhotosRows removes deleted Photos rows while preserving local folder paths")
+    func hashCachePrunesDeletedPhotosRowsPreservingLocalPaths() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("apd-prune-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try HashCacheStore(databaseURL: dir.appendingPathComponent("cache.sqlite"))
+        let sig = ImageSignature(pHashes: [0xABCD], dHashes: [0x01], wHashes: [0x02], isCorrupt: false)
+
+        try await store.upsert(assetID: "PHOTO-KEEP/L0/001", modificationTimestamp: 100, byteSize: 1000, partialSHA256: nil, fullSHA256: nil, signature: sig)
+        try await store.upsert(assetID: "PHOTO-DELETED/L0/001", modificationTimestamp: 100, byteSize: 1000, partialSHA256: nil, fullSHA256: nil, signature: sig)
+        try await store.upsert(assetID: "/Users/test/Photos/local.jpg", modificationTimestamp: 100, byteSize: 1000, partialSHA256: nil, fullSHA256: nil, signature: sig)
+
+        let pruned = try await store.pruneOrphanedPhotosRows(keepingIDs: ["PHOTO-KEEP/L0/001"])
+        #expect(pruned == 1)
+
+        let rows = try await store.loadAll()
+        #expect(rows["PHOTO-KEEP/L0/001"] != nil)
+        #expect(rows["PHOTO-DELETED/L0/001"] == nil)
+        #expect(rows["/Users/test/Photos/local.jpg"] != nil)
     }
 }

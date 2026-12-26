@@ -98,7 +98,12 @@ public actor PhotoLibraryScanner {
                     let id = asset.localIdentifier
                     guard let rec = recordByID[id] else { return }
                     let resources = PHAssetResource.assetResources(for: asset)
-                    let primary = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first
+                    let rawResource = resources.first {
+                        MediaFormatFidelity.infer(filename: $0.originalFilename, utiIdentifier: $0.uniformTypeIdentifier) == .raw
+                    }
+                    let primary = rawResource
+                        ?? resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto })
+                        ?? resources.first
                     let realName = primary?.originalFilename ?? rec.asset.filename
                     let realUTI = primary?.uniformTypeIdentifier
                     var mediaKind = rec.asset.mediaKind
@@ -872,6 +877,12 @@ public actor PhotoLibraryScanner {
             }
         }
 
+        // Auto-prune orphaned SQLite rows for assets deleted from Apple Photos (only under Full Access).
+        if await stager.authorizationStatus() == .authorized, !records.isEmpty {
+            let liveIDs = Set(records.map(\.asset.id))
+            _ = try? await cacheStore?.pruneOrphanedPhotosRows(keepingIDs: liveIDs)
+        }
+
         let elapsed = ProcessInfo.processInfo.systemUptime - scanStart
         return ScanSession(
             records: records,
@@ -1256,7 +1267,12 @@ public actor PhotoLibraryScanner {
                             guard let recIdx = recordIndexByID[id] else { return }
                             let rec = records[recIdx]
                             let resources = PHAssetResource.assetResources(for: asset)
-                            let primary = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first
+                            let rawResource = resources.first {
+                                MediaFormatFidelity.infer(filename: $0.originalFilename, utiIdentifier: $0.uniformTypeIdentifier) == .raw
+                            }
+                            let primary = rawResource
+                                ?? resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto })
+                                ?? resources.first
                             let realName = primary?.originalFilename ?? rec.asset.filename
                             let realUTI = primary?.uniformTypeIdentifier
                             var mediaKind = rec.asset.mediaKind
@@ -1316,6 +1332,12 @@ public actor PhotoLibraryScanner {
                     protectedAlbumAssetIDs: lockedAssetIDs
                 )
             }
+        }
+
+        // Auto-prune orphaned SQLite rows for assets deleted from Apple Photos (only under Full Access).
+        if await stager.authorizationStatus() == .authorized, !records.isEmpty {
+            let liveIDs = Set(records.map(\.asset.id))
+            _ = try? await cacheStore?.pruneOrphanedPhotosRows(keepingIDs: liveIDs)
         }
 
         let elapsed = ProcessInfo.processInfo.systemUptime - scanStart

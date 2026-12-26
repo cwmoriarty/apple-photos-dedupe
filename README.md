@@ -19,10 +19,10 @@ brew install --cask cwmoriarty/tap/apple-photos-dedupe
 
 Or install manually from the disk image:
 
-1. Download **`apple-photos-dedupe-1.2.0.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
+1. Download **`apple-photos-dedupe-1.3.0.dmg`** from [Releases](https://github.com/cwmoriarty/apple-photos-dedupe/releases/latest) and drag **apple-photos-dedupe** into **Applications**.
 2. Open **apple-photos-dedupe**, click **Scan Apple Photos**, and allow **Full Access** when macOS asks (or drag any local folder directly onto the window to scan files on disk).
-3. Inspect archival contact sheets side by side (filtering by **All / Exact / Visual / Video / Unstaged**, searching by filename, adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for the 4-mode **Optical Loupe** with **Side-by-Side**, **Split Wipe**, **Blink (`B`)**, **4× Pixel Diff (`D`)**, live **Focus Sharpness** comparison, and **3-Keyframe Video Filmstrips**, `K` or `⌘K` to **Skip**, `S` or `⌘↩` to **Stage**, `[` / `]` to step sheets, or `⌥⌘E` / `⌘E` / `⇧⌘E` to export an offline interactive **HTML Contact Sheet** with built-in Split-Wipe lightbox, JSON, or CSV audit report), then click **Stage to Album** (with 1-click **Undo** in the status banner).
-4. Open **Apple Photos**, inspect the **Review Duplicates** album, select the staged copies, and press **`⌘⌫` (Command-Delete)** to move them to **Recently Deleted** (pressing plain `Delete` inside a Photos album only removes them from the album). You can also reset the local hash database anytime from **File > Clear Local Hash Cache…**.
+3. Inspect archival contact sheets side by side (filtering by **All / Exact / Visual / Video / Unstaged**, searching by filename, adjusting the **Similarity** slider, pressing `Space` or `⌘Y` for the 4-mode **Optical Loupe** with **Side-by-Side**, **Split Wipe**, **Blink (`B`)**, **4× Pixel Diff (`D`)**, live **Focus Sharpness** comparison, **3-Keyframe Video Filmstrips**, and inline **Play Video (`P`)**, `K` or `⌘K` to **Skip**, `S` or `⌘↩` to **Stage**, `[` / `]` to step sheets, or `⌥⌘E` / `⌘E` / `⇧⌘E` to export an offline interactive **HTML Contact Sheet** with built-in Split-Wipe lightbox, JSON, or CSV audit report), then click **Stage to Album** (with 1-click **Undo** in the status banner).
+4. Open **Apple Photos**, inspect the **Review Duplicates** album, select the staged copies, and press **`⌘⌫` (Command-Delete)** to move them to **Recently Deleted** (pressing plain `Delete` inside a Photos album only removes them from the album; deleted items sync out of open contact sheets automatically). You can also reset the local hash database anytime from **File > Clear Local Hash Cache…**.
 
 To scan a folder on disk instead of Apple Photos, switch **Source** in the left sidebar to **Local Folder**, choose a folder, and click **Scan Folder**. Non-keeper duplicates in local folders move to macOS Trash only after you confirm, and symbolic links pointing outside the chosen folder are ignored.
 
@@ -127,10 +127,10 @@ Decoding entire video streams in software is prohibitively expensive. Tier 3 exp
 
 Given a duplicate cluster $S$ ($|S| \ge 2$), selecting the single **Keeper** reduces to finding the maximum element under a strict total order (`selectDuplicatesToStage`), evaluated as a lexicographic comparator tuple:
 
-$$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text{fidelity}, \; x.\text{mediaKind}, \; x.\text{pixels}, \; x.\text{bytes}, \; x.\text{hasGPS}, \; \pm x.\text{timestamp}, \; -x.\text{id}\bigr)$$
+$$\mathrm{rank}(x) = \bigl(\neg x.\text{corrupt}, \; x.\text{locked}, \; x.\text{resTier}, \; x.\text{fidelity}, \; x.\text{mediaKind}, \; x.\text{pixels}, \; x.\text{bytes}, \; x.\text{hasGPS}, \; \pm x.\text{timestamp}, \; -x.\text{id}\bigr)$$
 
-- **Decode safety invariant**: Because $\neg x.\text{corrupt}$ is the highest-order bit and clusters containing zero readable assets abort staging (`keeperID == nil`), a damaged or truncated file can never displace an intact copy, and at least one readable file always remains unstaged.
-- **Format fidelity hierarchy**: `RAW / ProRAW (4) > PNG / TIFF / BMP (3) > HEIC / AVIF (2) > JPEG / WebP / Lossy Video (1)`, followed by `Live Photo > Video > Still Photo`, pixel count ($W \times H$), byte size, GPS presence, capture timestamp (`Oldest` or `Newest`), and deterministic lexical `id` tie-breaking.
+- **Decode safety & resolution-tier invariants**: Because $\neg x.\text{corrupt}$ is the highest-order bit and clusters containing zero readable assets abort staging (`keeperID == nil`), a damaged or truncated file can never displace an intact copy. Coarse resolution tiers (`>= 6 MP` > `>= 1.5 MP` > `>= 0.35 MP` > `< 0.35 MP`) precede format fidelity so a tiny `320 × 240` lossless PNG thumbnail can never displace a full-resolution camera HEIC or JPEG while preserving strict total ordering.
+- **Format fidelity hierarchy**: Within the same resolution tier, `RAW / ProRAW / RAW+JPEG (4) > PNG / TIFF / BMP (3) > HEIC / AVIF (2) > JPEG / WebP / Lossy Video (1)`, followed by `Live Photo > Video > Still Photo`, exact pixel count ($W \times H$), byte size, GPS presence, capture timestamp (`Oldest` or `Newest`), and deterministic lexical `id` tie-breaking.
 
 ### 6. Systems Concurrency and SQLite WAL Persistence
 

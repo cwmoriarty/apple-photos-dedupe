@@ -336,6 +336,17 @@ public struct CandidateAsset: Identifiable, Hashable, Sendable, Codable {
         Int64(pixelWidth) * Int64(pixelHeight)
     }
 
+    /// Coarse resolution tier ensuring a tiny thumbnail (e.g. 320x240 PNG) can never outrank
+    /// a full-resolution camera original (e.g. 48 MP HEIC/JPEG), while preserving format fidelity
+    /// (RAW > PNG > HEIC > JPEG) across comparable resolutions under a strict total order.
+    public var resolutionTier: Int {
+        let px = pixelCount
+        if px >= 6_000_000 { return 3 } // 6 MP+ (full camera / 4K+ originals)
+        if px >= 1_500_000 { return 2 } // 1.5–6 MP (HD / medium export)
+        if px >= 350_000 { return 1 }   // 0.35–1.5 MP (small web / messaging share)
+        return 0                        // < 0.35 MP (thumbnails / icons)
+    }
+
     public var formatLabel: String {
         let ext = (filename as NSString).pathExtension.lowercased()
         switch ext {
@@ -519,15 +530,18 @@ public struct KeepPolicy: Sendable, Codable, Equatable {
             let rhsLocked = rhs.inProtectedAlbum || (protectFavorites && rhs.isFavorite)
             if lhsLocked != rhsLocked { return lhsLocked }
 
-            // 3. Format fidelity (RAW > Lossless > HEIC > Lossy) and Live Photo pairing.
+            // 3. Resolution tier guard (prevents tiny PNG thumbnails from displacing full-res camera originals).
+            if lhs.resolutionTier != rhs.resolutionTier { return lhs.resolutionTier > rhs.resolutionTier }
+
+            // 4. Format fidelity (RAW > Lossless > HEIC > Lossy) and Live Photo pairing within the same tier.
             if lhs.formatFidelity != rhs.formatFidelity { return lhs.formatFidelity > rhs.formatFidelity }
             if lhs.mediaKind != rhs.mediaKind { return lhs.mediaKind > rhs.mediaKind }
 
-            // 4. Resolution (pixel dimensions) and bitrate / file byte size.
+            // 5. Fine resolution (pixel dimensions) and bitrate / file byte size.
             if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
             if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
 
-            // 5. Metadata completeness (GPS, EXIF creationDate presence) and capture timestamp (strict total order).
+            // 6. Metadata completeness (GPS, EXIF creationDate presence) and capture timestamp (strict total order).
             if lhs.hasLocation != rhs.hasLocation { return lhs.hasLocation }
             let lhsHasDate = (lhs.creationDate != nil)
             let rhsHasDate = (rhs.creationDate != nil)
@@ -560,6 +574,11 @@ public struct KeepPolicy: Sendable, Codable, Equatable {
         if keeperLocked && !candLocked {
             if keeper.inProtectedAlbum { return "Locked in Protected Album" }
             return "Locked Favorite"
+        }
+        if keeper.resolutionTier != candidate.resolutionTier {
+            return keeper.resolutionTier > candidate.resolutionTier
+                ? "Substantially higher resolution (\(keeper.megapixelsText) over \(candidate.megapixelsText))"
+                : "Manual keeper override (\(keeper.megapixelsText) vs \(candidate.megapixelsText))"
         }
         if keeper.formatFidelity != candidate.formatFidelity {
             return keeper.formatFidelity > candidate.formatFidelity

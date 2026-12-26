@@ -170,4 +170,45 @@ struct KeepPolicyTests {
             #expect(decision.stageIDs == ["3", "2"])
         }
     }
+
+    @Test("Tiny lossless PNG thumbnail never displaces a full-resolution camera HEIC or JPEG original")
+    func tinyPNGThumbnailNeverBeatsFullResCameraOriginal() {
+        let fullResHEIC = CandidateAsset(
+            id: "full-heic",
+            filename: "IMG_4812.HEIC",
+            pixelWidth: 8064,
+            pixelHeight: 6048,
+            byteSize: 8_200_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let tinyPNGThumb = CandidateAsset(
+            id: "tiny-png",
+            filename: "thumb.png",
+            pixelWidth: 320,
+            pixelHeight: 240,
+            byteSize: 95_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let webJPG = CandidateAsset(
+            id: "web-jpg",
+            filename: "share.jpg",
+            pixelWidth: 1600,
+            pixelHeight: 1200,
+            byteSize: 420_000,
+            creationDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        let policy = KeepPolicy()
+        for perm in [
+            [tinyPNGThumb, fullResHEIC, webJPG],
+            [fullResHEIC, webJPG, tinyPNGThumb],
+            [webJPG, tinyPNGThumb, fullResHEIC],
+        ] {
+            let decision = policy.selectDuplicatesToStage(in: perm)
+            #expect(decision.keeperID == "full-heic")
+            #expect(Set(decision.stageIDs) == Set(["tiny-png", "web-jpg"]))
+        }
+        let reason = policy.decisionReason(keeper: fullResHEIC, over: tinyPNGThumb)
+        #expect(reason.contains("Substantially higher resolution"))
+    }
 }
